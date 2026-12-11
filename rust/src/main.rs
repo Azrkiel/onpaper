@@ -1,0 +1,291 @@
+//! onpaper: find research papers, retrieve verified full text, follow their
+//! citations, and keep everything in a local full-text index.
+//!
+//!   onpaper search QUERY [--limit N]
+//!   onpaper fetch REF [--title T] [--cookies FILE --cookie-host HOST]... [--library-proxy TPL]
+//!                     [--local-pdf FILE] [--email ADDR] [--anna-base URL] [--obscura PATH]
+//!                     [--render obscura|firecrawl|none] [--strict] [--keep-raw DIR]
+//!   onpaper find QUERY [--limit N]
+//!   onpaper read ID
+//!   onpaper refs REF [--limit N]
+//!   onpaper check REF
+//!   onpaper page URL [--render obscura|firecrawl|none] [--obscura PATH] [--keep-raw DIR]
+//!   onpaper serve [--http ADDR]
+//!
+//! Global: --db PATH (default ./papers.sqlite, or ONPAPER_DB).
+
+mod db;
+mod extract;
+mod fetch;
+mod integrity;
+#[cfg(feature = "mcp")]
+mod mcp;
+mod meta;
+mod net;
+mod page;
+mod refs;
+mod render;
+mod search;
+mod text;
+mod verify;
+
+use std::io::Write;
+
+use lexopt::prelude::*;
+use serde_json::{json, Value};
+
+use net::{miss, Client, Miss, R};
+
+const USAGE: &str = "usage: onpaper [--db PATH] <search|fetch|find|read|refs|check|page|serve> ...
+  search QUERY [--limit N]          find papers in Crossref, DataCite and arXiv
+  fetch REF [options]               retrieve, verify and index a paper (DOI, arXiv ID or URL)
+  find QUERY [--limit N]            search the local index
+  read ID                           print an indexed document
+  refs REF [--limit N]              resolve and verify a paper's reference list
+  refs --text REFERENCE             resolve and verify one printed reference
+  check REF                         retraction, correction and preprint status
+  page URL [--render ENGINE]        index a non-paper page (registry, dataset, JS page)
+  serve [--http ADDR]               run as an MCP server (stdio by default)";
+
+#[derive(Default)]
+pub struct Args {
+    pub cmd: String,
+    pub positional: Option<String>,
+    pub db: String,
+    pub limit: usize,
+    pub title: Option<String>,
+    pub cookies: Option<String>,
+    pub cookie_hosts: Vec<String>,
+    pub library_proxy: Option<String>,
+    pub local_pdf: Option<String>,
+    pub email: Option<String>,
+    pub anna_base: Option<String>,
+    pub obscura: Option<String>,
+    pub render: Option<String>,
+    pub keep_raw: Option<String>,
+    pub strict: bool,
+    pub http: Option<String>,
+    pub text: Option<String>,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn parse() -> Result<Args, lexopt::Error> {
+    let mut a = Args {
+        db: env("ONPAPER_DB").unwrap_or_else(|| "papers.sqlite".into()),
+        limit: 0,
+        library_proxy: env("PAPER_LIBRARY_PROXY"),
+        email: env("UNPAYWALL_EMAIL"),
+        anna_base: env("ANNA_BASE"),
+        keep_raw: env("ONPAPER_RAW_DIR"),
+        ..Default::default()
+    };
+    let mut p = lexopt::Parser::from_env();
+    while let Some(arg) = p.next()? {
+        match arg {
+            Long("db") => a.db = p.value()?.string()?,
+            Long("limit") => a.limit = p.value()?.parse()?,
+            Long("title") => a.title = Some(p.value()?.string()?),
+            Long("cookies") => a.cookies = Some(p.value()?.string()?),
+            Long("cookie-host") => a.cookie_hosts.push(p.value()?.string()?.to_lowercase()),
+            Long("library-proxy") => a.library_proxy = Some(p.value()?.string()?),
+            Long("local-pdf") => a.local_pdf = Some(p.value()?.string()?),
+            Long("email") => a.email = Some(p.value()?.string()?),
+            Long("anna-base") => a.anna_base = Some(p.value()?.string()?),
+            Long("obscura") => a.obscura = Some(p.value()?.string()?),
+            Long("render") => a.render = Some(p.value()?.string()?),
+            Long("keep-raw") => a.keep_raw = Some(p.value()?.string()?),
+            Long("strict") => a.strict = true,
+            Long("http") => a.http = Some(p.value()?.string()?),
+            Long("text") => a.text = Some(p.value()?.string()?),
+            Short('h') | Long("help") => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            Short('V') | Long("version") => {
+                println!("onpaper {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            Value(v) if a.cmd.is_empty() => a.cmd = v.string()?,
+            Value(v) if a.positional.is_none() => a.positional = Some(v.string()?),
+            _ => return Err(arg.unexpected()),
+        }
+    }
+    Ok(a)
+}
+
+fn print_json(v: &Value, pretty: bool) {
+    let s = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) }.unwrap_or_default();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{s}");
+}
+
+fn flush_notes(c: &Client) {
+    let notes = c.take_notes();
+    if !notes.is_empty() {
+        eprintln!("{}", notes.join("\n"));
+    }
+}
+
+pub fn fetch_opts(a: &Args, reference: String) -> R<fetch::FetchOpts> {
+    Ok(fetch::FetchOpts {
+        reference,
+        title: a.title.clone(),
+        library_proxy: a.library_proxy.clone(),
+        cookies: a.cookies.is_some(),
+        local_pdf: a.local_pdf.clone(),
+        email: a.email.clone(),
+        anna_base: a.anna_base.clone(),
+        engine: render::Engine::from_flags(a.render.as_deref(), a.obscura.as_deref())?,
+        keep_raw: a.keep_raw.clone(),
+        strict: a.strict,
+    })
+}
+
+fn run(a: Args) -> R<i32> {
+    let need = |what: &str| -> R<String> {
+        a.positional.clone().ok_or_else(|| Miss(format!("{} needs {what}\n{USAGE}", a.cmd)))
+    };
+    let limit = |default: usize| -> R<usize> {
+        let l = if a.limit == 0 { default } else { a.limit };
+        if !(1..=300).contains(&l) { miss("limit must be 1 to 300") } else { Ok(l) }
+    };
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn umask(mask: u32) -> u32;
+        }
+        umask(0o077);
+    }
+    if a.cookies.is_some() && a.cmd != "fetch" {
+        return miss("--cookies is only used by fetch");
+    }
+    match a.cmd.as_str() {
+        "search" => {
+            let c = Client::new(None, &[])?;
+            let hits = search::search(&c, &need("a query")?, limit(5)?.min(100));
+            print_json(&serde_json::to_value(&hits).unwrap_or(Value::Null), true);
+            flush_notes(&c);
+            Ok(i32::from(hits.is_empty()))
+        }
+        "fetch" => {
+            let c = Client::new(a.cookies.as_deref(), &a.cookie_hosts)?;
+            let o = fetch_opts(&a, need("a DOI, arXiv ID or URL")?)?;
+            let mut dbc = db::open(&a.db)?;
+            let r = fetch::fetch(&c, &mut dbc, &o);
+            flush_notes(&c);
+            print_json(&r?, false);
+            Ok(0)
+        }
+        "find" => {
+            let dbc = db::open(&a.db)?;
+            print_json(&db::find(&dbc, &need("search terms")?, limit(5)?)?, true);
+            Ok(0)
+        }
+        "read" => {
+            let id: i64 = need("a document id")?.parse().map_err(|_| Miss("document id must be a number".into()))?;
+            let dbc = db::open(&a.db)?;
+            print!("{}", render_doc(&db::read(&dbc, id)?));
+            Ok(0)
+        }
+        "refs" => {
+            let c = Client::new(None, &[])?;
+            let r = match &a.text {
+                Some(t) => Ok(refs::resolve_text(&c, t)),
+                None => refs::refs(&c, &need("a DOI, arXiv ID or URL")?, limit(300)?),
+            };
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "check" => {
+            let c = Client::new(None, &[])?;
+            let r = check(&c, &need("a DOI or arXiv ID")?);
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "page" => {
+            let c = Client::new(None, &[])?;
+            let o = page::PageOpts {
+                url: need("an HTTPS URL")?,
+                engine: render::Engine::from_flags(a.render.as_deref().or(Some("none")), a.obscura.as_deref())?,
+                keep_raw: a.keep_raw.clone(),
+            };
+            let mut dbc = db::open(&a.db)?;
+            let r = page::page(&c, &mut dbc, &o);
+            flush_notes(&c);
+            print_json(&r?, false);
+            Ok(0)
+        }
+        "serve" => serve(&a),
+        "" => miss(USAGE),
+        other => miss(format!("unknown command {other}\n{USAGE}")),
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn serve(a: &Args) -> R<i32> {
+    mcp::serve(a.db.clone(), a.http.clone(), a.email.clone()).map(|_| 0)
+}
+
+#[cfg(not(feature = "mcp"))]
+fn serve(_: &Args) -> R<i32> {
+    miss("this build has no MCP server (rebuild with --features mcp)")
+}
+
+pub fn check(c: &Client, reference: &str) -> R<Value> {
+    let t = fetch::parse_ref(reference)?;
+    if t.doi.is_empty() {
+        return miss("check needs a DOI or arXiv ID");
+    }
+    let rec = meta::lookup(c, &t.doi, &t.arxiv);
+    let Some(r) = rec.as_ref() else { return miss(format!("{} is not registered with Crossref, DataCite or arXiv", t.doi)) };
+    let mut v = integrity::check(c, Some(r), &t.doi);
+    v["work"] = json!(meta::citation(r, &meta::link_for(r)));
+    v["type"] = json!(r.kind);
+    Ok(v)
+}
+
+pub fn render_doc(s: &db::Stored) -> String {
+    let mut out = format!("# {}\n\n{}\n\n{}\n", s.title, s.source, s.fetched);
+    if let Some(cite) = s.meta.get("cite").and_then(|c| c.as_str()) {
+        out.push_str(&format!("\nCite: {cite}\n"));
+    }
+    if s.kind == "page" {
+        out.push_str("\nKind: web page (not peer reviewed)\n");
+    }
+    if let Some(status) = s.integrity.get("status").and_then(|x| x.as_str()) {
+        if status != "no notices found" && !status.starts_with("not ") {
+            out.push_str(&format!("\nIntegrity: {status}\n"));
+        }
+    }
+    if let Some(ff) = &s.first_fetched {
+        if *ff != s.fetched {
+            out.push_str(&format!("\nFirst retrieved: {ff}\n"));
+        }
+    }
+    for (loc, txt) in &s.passages {
+        out.push_str(&format!("\n## {loc}\n\n{txt}\n"));
+    }
+    out
+}
+
+fn main() {
+    let a = match parse() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("onpaper: {e}\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    match run(a) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("onpaper: {e}");
+            std::process::exit(1);
+        }
+    }
+}
