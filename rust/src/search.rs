@@ -1,0 +1,193 @@
+//! Registry search: Crossref, DataCite and arXiv, with Europe PMC as a fallback.
+
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::meta::{self, ARXIV_API, CROSSREF, DATACITE, EP};
+use crate::net::{enc, Client};
+use crate::text::{clean, title_matches, words};
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Hit {
+    pub title: String,
+    pub doi: String,
+    pub year: Option<i64>,
+    pub authors: Vec<String>,
+    pub registry: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
+fn year_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.get(..4).and_then(|y| y.parse().ok()),
+        _ => None,
+    }
+}
+
+pub fn crossref_hits(v: &Value) -> Vec<Hit> {
+    v["message"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|it| {
+            let title = clean(it["title"][0].as_str()?);
+            let doi = it["DOI"].as_str()?.to_lowercase();
+            (!title.is_empty()).then(|| Hit {
+                title,
+                doi,
+                year: year_of(&it["issued"]["date-parts"][0][0]),
+                authors: it["author"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|a| a["family"].as_str().or(a["name"].as_str()).unwrap_or("").to_string())
+                    .collect(),
+                registry: "Crossref".into(),
+                kind: it["type"].as_str().unwrap_or("").into(),
+            })
+        })
+        .collect()
+}
+
+pub fn datacite_hits(v: &Value) -> Vec<Hit> {
+    v["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let a = &r["attributes"];
+            Some(Hit {
+                title: clean(a["titles"][0]["title"].as_str()?),
+                doi: a["doi"].as_str()?.to_lowercase(),
+                year: year_of(&a["publicationYear"]),
+                authors: a["creators"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| c["familyName"].as_str().or(c["name"].as_str()).unwrap_or("").to_string())
+                    .collect(),
+                registry: "DataCite".into(),
+                kind: a["types"]["resourceTypeGeneral"].as_str().unwrap_or("").into(),
+            })
+        })
+        .collect()
+}
+
+pub fn arxiv_query(c: &Client, query: &str, rows: usize) -> Vec<meta::Record> {
+    // arXiv's search drops stop words, and an AND clause on one matches nothing.
+    const STOP: &[&str] = &["a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "its", "of", "on", "or", "that", "the", "to", "was", "with"];
+    let terms: Vec<String> = words(query).into_iter().filter(|w| w.len() > 1 && !STOP.contains(&w.as_str())).take(12).collect();
+    if terms.is_empty() {
+        return vec![];
+    }
+    let q = terms.iter().map(|w| format!("all:{w}")).collect::<Vec<_>>().join(" AND ");
+    match c.get(&format!("{ARXIV_API}?search_query={}&max_results={rows}", enc(&q)), false) {
+        Ok(r) => meta::parse_arxiv_feed(&r.data),
+        Err(e) => {
+            c.note("arXiv search", &e.0);
+            vec![]
+        }
+    }
+}
+
+pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
+    let count = (2 * limit).clamp(10, 100);
+    let mut results = crossref_hits(&c.api(&format!("{CROSSREF}?query.bibliographic={}&rows={count}", enc(query))));
+    let qwords = words(query);
+    // Use the best overlapping registry title to split a title-plus-author query.
+    let mut expression = qwords.join(" ");
+    for it in results.iter().take(4) {
+        let tw = words(&it.title);
+        if tw.len() >= 3 && title_matches(&it.title, query) {
+            let extra: Vec<String> = qwords.iter().filter(|w| !tw.contains(w)).cloned().collect();
+            expression = format!("titles.title:\"{}\"", tw.join(" "));
+            for w in extra {
+                if w.len() == 4 && w.chars().all(|c| c.is_ascii_digit()) {
+                    expression += &format!(" AND publicationYear:{w}");
+                } else {
+                    expression += &format!(" AND creators.name:\"{w}\"");
+                }
+            }
+            break;
+        }
+    }
+    results.extend(datacite_hits(&c.api(&format!("{DATACITE}?query={}&page[size]={count}", enc(&expression)))));
+    // arXiv-only works (many ML papers) have no Crossref record of their own.
+    for r in arxiv_query(c, query, 5) {
+        results.push(Hit {
+            title: r.title,
+            doi: r.doi,
+            year: r.year,
+            authors: r.authors,
+            registry: "arXiv".into(),
+            kind: "preprint".into(),
+        });
+    }
+    if results.is_empty() {
+        let v = c.api(&format!("{EP}/search?query={}&pageSize={limit}&format=json", enc(query)));
+        for it in v["resultList"]["result"].as_array().into_iter().flatten() {
+            if let (Some(doi), Some(title)) = (it["doi"].as_str(), it["title"].as_str()) {
+                results.push(Hit {
+                    title: clean(title),
+                    doi: doi.to_lowercase(),
+                    year: year_of(&it["pubYear"]),
+                    authors: vec![it["authorString"].as_str().unwrap_or("").to_string()],
+                    registry: "Europe PMC".into(),
+                    kind: String::new(),
+                });
+            }
+        }
+    }
+    rank(results, query, limit)
+}
+
+pub fn rank(mut results: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
+    let qwords: std::collections::HashSet<String> = words(query).into_iter().collect();
+    let key = |it: &Hit| {
+        let tw: std::collections::HashSet<String> = words(&it.title).into_iter().collect();
+        let aw: std::collections::HashSet<String> = words(&it.authors.join(" ")).into_iter().collect();
+        let year = it.year.map(|y| y.to_string()).unwrap_or_default();
+        let overlap = qwords.iter().filter(|w| tw.contains(*w) || aw.contains(*w) || **w == year).count();
+        let share = qwords.iter().filter(|w| tw.contains(*w)).count() as f64 / tw.len().max(1) as f64;
+        let earliest = match it.year {
+            Some(y) if tw.len() >= 3 && title_matches(&it.title, query) => -y,
+            _ => -9999,
+        };
+        // Registry copies (JSTOR 10.2307) and components lose ties to the publisher record.
+        let primary = !it.doi.starts_with("10.2307/") && it.kind != "component" && it.kind != "peer-review";
+        (overlap, (share * 1000.0) as i64, !aw.is_empty(), earliest, primary)
+    };
+    results.sort_by(|a, b| key(b).cmp(&key(a)));
+    let mut seen = std::collections::HashSet::new();
+    results.retain(|it| seen.insert(it.doi.to_lowercase()));
+    results.truncate(limit);
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_title_and_author() {
+        let mk = |t: &str, d: &str, y, a: &str| Hit {
+            title: t.into(),
+            doi: d.into(),
+            year: Some(y),
+            authors: vec![a.into()],
+            registry: "Crossref".into(),
+            kind: String::new(),
+        };
+        let r = rank(
+            vec![
+                mk("Attention is not all you need", "10.1/x", 2021, "Dong"),
+                mk("Attention is all you need", "10.48550/arxiv.1706.03762", 2017, "Vaswani"),
+            ],
+            "attention is all you need vaswani",
+            5,
+        );
+        assert_eq!(r[0].doi, "10.48550/arxiv.1706.03762");
+    }
+}
