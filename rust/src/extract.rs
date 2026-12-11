@@ -80,7 +80,7 @@ pub fn pdf_doc(data: &[u8]) -> R<Doc> {
         .iter()
         .enumerate()
         .filter(|(_, p)| !p.trim().is_empty())
-        .map(|(i, p)| (format!("Page {}", i + 1), p.trim().to_string()))
+        .map(|(i, p)| (format!("Page {}", i + 1), dehyphenate(p.trim())))
         .collect();
     if body.is_empty() {
         return miss("PDF has no extractable text (scanned image? OCR it first)");
@@ -88,6 +88,45 @@ pub fn pdf_doc(data: &[u8]) -> R<Doc> {
     let first = raw_pages.iter().take(2).cloned().collect::<Vec<_>>().join("\n");
     let title = info_title.unwrap_or_else(|| first_page_title(raw_pages[0]));
     Ok(Doc { kind: "pdf", title, body, pages: Some(n_pages as u32), first, structure: "pages", ..Default::default() })
+}
+
+/// Rejoin words that the PDF broke at a line end ("estima-\ntion" becomes
+/// "estimation"). Only a letter, a hyphen, a line break and a lower-case
+/// letter qualify, so dashes, numbers and capitalised names stay as printed.
+pub fn dehyphenate(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let mut line = lines[i].to_string();
+        while i + 1 < lines.len() {
+            let t = line.trim_end();
+            let before = t.strip_suffix('-').and_then(|x| x.chars().last());
+            // pdftotext sometimes leaves one blank line inside a broken word.
+            let j = if lines[i + 1].trim().is_empty() && i + 2 < lines.len() { i + 2 } else { i + 1 };
+            let next = lines[j].trim_start();
+            let after = next.chars().next();
+            if before.is_some_and(char::is_alphabetic) && !t.ends_with("--") && after.is_some_and(char::is_lowercase) {
+                let (word, rest) = next.split_once(char::is_whitespace).unwrap_or((next, ""));
+                line = format!("{}{word}", &t[..t.len() - 1]);
+                // The rest of the next line stays on a line of its own.
+                if !rest.trim().is_empty() {
+                    out.push_str(&line);
+                    out.push('\n');
+                    line = rest.trim_start().to_string();
+                }
+                i = j;
+            } else {
+                break;
+            }
+        }
+        out.push_str(&line);
+        if i + 1 < lines.len() {
+            out.push('\n');
+        }
+        i += 1;
+    }
+    out
 }
 
 /// The document title from the PDF's own metadata, when it looks like a title
@@ -210,16 +249,39 @@ pub fn xml_doc(data: &[u8]) -> R<Doc> {
             }
         }
     }
-    for p in body.descendants().filter(|n| name(n, "p")) {
-        let label = p
-            .ancestors()
+    let section = |n: roxmltree::Node| {
+        n.ancestors()
             .find(|a| name(a, "sec"))
             .and_then(|s| s.children().find(|n| name(n, "title")))
             .map(txt)
-            .unwrap_or_else(|| "Body".into());
-        let t = txt(p);
-        if !t.is_empty() {
-            d.body.push((label, t));
+            .unwrap_or_else(|| "Body".into())
+    };
+    // Paragraphs and tables in document order; a table keeps one row per line,
+    // cells split by " | ", so its numbers stay searchable and quotable.
+    for n in body.descendants() {
+        if name(&n, "p") && !n.ancestors().skip(1).any(|a| name(&a, "table")) {
+            let t = txt(n);
+            if !t.is_empty() {
+                d.body.push((section(n), t));
+            }
+        } else if name(&n, "table") {
+            let rows: Vec<String> = n
+                .descendants()
+                .filter(|r| name(r, "tr"))
+                .map(|r| r.children().filter(|c| name(c, "td") || name(c, "th")).map(txt).collect::<Vec<_>>().join(" | "))
+                .filter(|r| !r.replace('|', "").trim().is_empty())
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let label = n
+                .ancestors()
+                .find(|a| name(a, "table-wrap"))
+                .and_then(|w| w.children().find(|c| name(c, "label")))
+                .map(txt)
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| "Table".into());
+            d.body.push((format!("{} · {label}", section(n)), rows.join("\n")));
         }
     }
     d.first = format!("{}\n{}", d.title, d.body.iter().take(6).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n"));
@@ -466,6 +528,24 @@ pub fn html_doc(data: &[u8], url: &str) -> (Doc, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dehyphenates_line_breaks_only() {
+        assert_eq!(super::dehyphenate("the estima-\ntion of fold\nchange"), "the estimation\nof fold\nchange");
+        assert_eq!(super::dehyphenate("RNA-\nSeq and Hodgkin-\nHuxley"), "RNA-\nSeq and Hodgkin-\nHuxley");
+        assert_eq!(super::dehyphenate("pages 12-\n14 and a --\nnote"), "pages 12-\n14 and a --\nnote");
+        assert_eq!(super::dehyphenate("one-\nline"), "oneline");
+        assert_eq!(super::dehyphenate("for decom-\n\nmissioning AI"), "for decommissioning\nAI");
+        assert_eq!(super::dehyphenate("of communi-\n\nAccountability"), "of communi-\n\nAccountability");
+    }
+
+    #[test]
+    fn jats_tables_kept() {
+        let x = r#"<?xml version="1.0"?><article><front><article-meta><article-title>T</article-title></article-meta></front><body><sec><title>Results</title><p>Text before.</p><table-wrap><label>Table 1</label><caption><p>Counts.</p></caption><table><thead><tr><th>Gene</th><th>Fold</th></tr></thead><tbody><tr><td>TP53</td><td>2.4</td></tr></tbody></table></table-wrap></sec></body></article>"#;
+        let d = super::xml_doc(x.as_bytes()).unwrap();
+        assert!(d.body.iter().any(|(l, t)| l == "Results · Table 1" && t == "Gene | Fold\nTP53 | 2.4"));
+        assert!(d.body.iter().any(|(_, t)| t == "Counts."));
+    }
+
     use super::*;
 
     const T: &str = "Freshwater samples were collected and compared across sites. ";

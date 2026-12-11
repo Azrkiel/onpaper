@@ -3,7 +3,7 @@
 //!
 //!   onpaper search QUERY [--limit N]
 //!   onpaper fetch REF [--title T] [--cookies FILE --cookie-host HOST]... [--library-proxy TPL]
-//!                     [--local-pdf FILE] [--email ADDR] [--anna-base URL] [--obscura PATH]
+//!                     [--local-pdf FILE] [--email ADDR] [--obscura PATH]
 //!                     [--render obscura|firecrawl|none] [--strict] [--keep-raw DIR]
 //!   onpaper find QUERY [--limit N]
 //!   onpaper read ID
@@ -78,6 +78,7 @@ fn parse() -> Result<Args, lexopt::Error> {
         limit: 0,
         library_proxy: env("PAPER_LIBRARY_PROXY"),
         email: env("UNPAYWALL_EMAIL"),
+        #[cfg(feature = "annas-archive")]
         anna_base: env("ANNA_BASE"),
         keep_raw: env("ONPAPER_RAW_DIR"),
         ..Default::default()
@@ -93,6 +94,7 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("library-proxy") => a.library_proxy = Some(p.value()?.string()?),
             Long("local-pdf") => a.local_pdf = Some(p.value()?.string()?),
             Long("email") => a.email = Some(p.value()?.string()?),
+            #[cfg(feature = "annas-archive")]
             Long("anna-base") => a.anna_base = Some(p.value()?.string()?),
             Long("obscura") => a.obscura = Some(p.value()?.string()?),
             Long("render") => a.render = Some(p.value()?.string()?),

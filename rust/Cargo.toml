@@ -18,6 +18,9 @@ mcp = ["dep:rmcp", "dep:tokio", "dep:schemars"]
 mcp-http = ["mcp", "rmcp/transport-streamable-http-server", "dep:axum"]
 # Offline replay of captured HTTP responses, for the benchmark only.
 replay = []
+# Shadow-library fallback (`--anna-base`). Off by default: copies found there have
+# no verifiable provenance and may infringe copyright.
+annas-archive = []
 
 [dependencies]
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }

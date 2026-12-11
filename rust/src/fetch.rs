@@ -239,6 +239,7 @@ fn late_candidates(c: &Client, o: &FetchOpts, doi: &str) -> Vec<Cand> {
     out
 }
 
+#[cfg(feature = "annas-archive")]
 fn archive_candidates(c: &Client, base: &str, doi: &str, title: &str) -> Vec<Cand> {
     let base = base.trim_end_matches('/');
     let Ok(origin) = crate::net::check_url(base) else { return vec![] };
@@ -378,6 +379,7 @@ pub fn fetch(c: &Client, db_conn: &mut Connection, o: &FetchOpts) -> R<Value> {
             }
             late_done = true;
             cands.extend(late_candidates(c, o, if t.arxiv.is_empty() { &t.doi } else { "" }));
+            #[cfg(feature = "annas-archive")]
             if let Some(base) = &o.anna_base {
                 cands.extend(archive_candidates(c, base, &t.doi, &title));
             }
