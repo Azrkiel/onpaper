@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::meta::{self, Notice, Record, CROSSREF, OPENALEX};
 use crate::net::{doi_link, doi_path, enc, Client};
-use crate::text::{name_in, joined, title_similarity};
+use crate::text::{joined, name_in, title_similarity, words};
 
 fn rank(kind: &str) -> u8 {
     let k = kind.to_lowercase();
@@ -71,22 +71,35 @@ pub fn published_version(c: &Client, pre: &Record) -> Option<(String, &'static s
         enc(&pre.title)
     ));
     let first = pre.authors.first().map(|a| a.to_lowercase()).unwrap_or_default();
+    let mut near: Option<(f64, String)> = None;
     for it in v["message"]["items"].as_array().into_iter().flatten() {
         let r = meta::from_crossref(it);
         if r.doi.is_empty() || r.doi.starts_with("10.48550/") {
             continue;
         }
-        let authors = joined(&r.authors.join(" "));
-        if title_similarity(&pre.title, &r.title) >= 0.95 && !first.is_empty() && name_in(&first, &authors) {
-            if let (Some(a), Some(b)) = (pre.year, r.year) {
-                if b < a - 1 {
-                    continue;
-                }
+        if let (Some(a), Some(b)) = (pre.year, r.year) {
+            if b < a - 1 {
+                continue;
             }
+        }
+        let authors = joined(&r.authors.join(" "));
+        if first.is_empty() || !name_in(&first, &authors) {
+            continue;
+        }
+        let sim = title_similarity(&pre.title, &r.title);
+        if sim >= 0.95 {
             return Some((r.doi, "title and first-author match"));
         }
+        // Titles are often reworded slightly on publication ("Models" becomes
+        // "Designs"). Accept a close title only when most of the author list
+        // agrees too.
+        let named: Vec<&String> = pre.authors.iter().filter(|a| words(a).iter().any(|w| w.len() >= 3)).take(6).collect();
+        let shared = named.iter().filter(|a| name_in(a, &authors)).count();
+        if sim >= 0.8 && named.len() >= 2 && shared * 4 >= named.len() * 3 && near.as_ref().is_none_or(|(s, _)| sim > *s) {
+            near = Some((sim, r.doi));
+        }
     }
-    None
+    near.map(|(_, doi)| (doi, "close title and most authors match"))
 }
 
 fn looks_like_notice(title: &str) -> bool {
@@ -209,5 +222,13 @@ mod tests {
         assert!(rank("retraction") > rank("correction"));
         assert!(looks_like_notice("retraction notice to: some paper"));
         assert!(!looks_like_notice("retracted: hydroxychloroquine or chloroquine with or without a macrolide"));
+    }
+
+    #[test]
+    fn title_reworded_on_publication() {
+        let a = "Text2CAD: Generating Sequential CAD Models from Beginner-to-Expert Level Text Prompts";
+        let b = "Text2CAD: Generating Sequential CAD Designs from Beginner-to-Expert Level Text Prompts";
+        let s = title_similarity(a, b);
+        assert!((0.8..0.95).contains(&s), "{s}");
     }
 }

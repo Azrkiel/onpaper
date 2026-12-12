@@ -138,6 +138,33 @@ pub fn name_in(name: &str, hay_joined: &str) -> bool {
     !w.is_empty() && hay_joined.contains(&format!(" {} ", w.join(" ")))
 }
 
+/// Separate affiliation marks that PDF text glues onto names: "Seff1,2" and
+/// "Yavartanoo¹" become "Seff 1,2" and "Yavartanoo 1", so a family name
+/// still matches as a whole word.
+pub fn unglue_marks(s: &str) -> String {
+    let norm: String = s.nfkc().collect();
+    let mut out = String::with_capacity(norm.len() + 16);
+    let mut prev_letter = false;
+    for ch in norm.chars() {
+        if prev_letter && ch.is_ascii_digit() {
+            out.push(' ');
+        }
+        prev_letter = ch.is_alphabetic();
+        out.push(ch);
+    }
+    out
+}
+
+static SMALL_CAPS: std::sync::LazyLock<regex_lite::Regex> =
+    std::sync::LazyLock::new(|| regex_lite::Regex::new(r"\b([A-Z]) ([A-Z]{2,})\b").unwrap());
+
+/// Rejoin words that pdftotext split when a title is set in small caps:
+/// "G ENERATING CAD C ODE" becomes "GENERATING CAD CODE". Used only as an
+/// extra reading of the text, never in place of the original.
+pub fn unsmallcap(s: &str) -> String {
+    SMALL_CAPS.replace_all(s, "$1$2").into_owned()
+}
+
 pub fn word_count(s: &str) -> usize {
     s.split_whitespace().count()
 }
@@ -182,6 +209,18 @@ mod tests {
             "A survey of best practices for RNA-seq\ndata analysis") >= 0.99);
         assert!(name_in("Schrödinger", &joined("by E. Schrodinger")));
         assert_eq!(strip_markup("The <i>E. coli</i> &amp; me"), "The E. coli & me");
+    }
+
+    #[test]
+    fn pdf_name_and_small_caps_artefacts() {
+        let hay = joined(&unglue_marks("Ari Seff1,2 Wenda Zhou3∗ Mohsen Yavartanoo¹ and R2D2 Lab"));
+        assert!(name_in("Seff", &hay));
+        assert!(name_in("Yavartanoo", &hay));
+        assert!(!name_in("Seff", &joined("Ari Seff1,2")));
+        let t = "CAD-Coder: Text-to-CAD Generation with Chain-of-Thought";
+        assert_eq!(unsmallcap("A S OLVER -A IDED H IERARCHICAL L ANGUAGE"), "A SOLVER -AIDED HIERARCHICAL LANGUAGE");
+        assert!(title_score("A Solver-Aided Hierarchical Language", &unsmallcap("A S OLVER -A IDED H IERARCHICAL L ANGUAGE")) >= 0.99);
+        assert!(title_score(t, &unsmallcap("CAD-C ODER : T EXT - TO -CAD G ENERATION WITH C HAIN - OF -T HOUGHT")) >= 0.9);
     }
 
     #[test]

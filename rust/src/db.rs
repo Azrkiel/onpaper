@@ -207,6 +207,15 @@ pub struct Stored {
     pub passages: Vec<(String, String)>,
 }
 
+/// The most recently retrieved document stored under `ident` (a DOI or URL).
+pub fn latest(db: &Connection, ident: &str) -> R<Option<Stored>> {
+    let id: Option<i64> = db
+        .query_row("SELECT id FROM docs WHERE lower(ident)=lower(?1) ORDER BY fetched DESC LIMIT 1", params![ident], |r| r.get(0))
+        .optional()
+        .map_err(sql)?;
+    id.map(|i| read(db, i)).transpose()
+}
+
 pub fn read(db: &Connection, id: i64) -> R<Stored> {
     let row = db
         .query_row(

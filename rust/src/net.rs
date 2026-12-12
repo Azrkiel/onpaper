@@ -265,15 +265,108 @@ impl Client {
         })
     }
 
+    /// GET with extra request headers (an API key or an Accept type). The
+    /// headers go only to the first host: a redirect elsewhere drops them.
+    pub fn get_with(&self, url: &str, headers: &[(&str, String)], limit: u64) -> R<Resp> {
+        let mut last = Miss("no attempt".into());
+        for attempt in 0..2 {
+            match self.get_once_h(url, false, limit, headers) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    let transient = matches!(e.0.as_str(), "timeout" | "HTTP 502" | "HTTP 503" | "HTTP 504");
+                    if attempt == 1 || !transient {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(800));
+                    last = e;
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// JSON API call with headers; failures become notes and an empty value.
+    pub fn api_with(&self, url: &str, headers: &[(&str, String)]) -> serde_json::Value {
+        match self.get_with(url, headers, 8 * 1024 * 1024) {
+            Ok(r) => serde_json::from_slice(&r.data).unwrap_or_else(|_| {
+                self.note(url, "invalid JSON");
+                serde_json::Value::Null
+            }),
+            Err(e) => {
+                self.note(url, &e.0);
+                serde_json::Value::Null
+            }
+        }
+    }
+
+    /// Stream a large file (a registry data dump) to `path` without holding it
+    /// in memory. Returns the number of bytes written.
+    pub fn download(&self, url: &str, path: &std::path::Path, limit: u64) -> R<u64> {
+        let tmp = path.with_extension("part");
+        #[cfg(feature = "replay")]
+        if let Some(dir) = &self.replay {
+            check_url(url)?;
+            let r = self.replayed(dir, url)?;
+            std::fs::write(&tmp, &r.data).map_err(|e| Miss(e.to_string()))?;
+            std::fs::rename(&tmp, path).map_err(|e| Miss(e.to_string()))?;
+            return Ok(r.data.len() as u64);
+        }
+        let u = check_url(url)?;
+        let mut resp = self.agent.get(u.as_str()).call().map_err(|e| Miss(short_err(&e)))?;
+        let status = resp.status().as_u16();
+        if status >= 400 || (300..400).contains(&status) {
+            return miss(format!("HTTP {status}"));
+        }
+        let mut f = std::fs::File::create(&tmp).map_err(|e| Miss(e.to_string()))?;
+        let n = std::io::copy(&mut resp.body_mut().with_config().limit(limit).reader(), &mut f).map_err(|e| Miss(format!("download failed: {e}")))?;
+        std::fs::rename(&tmp, path).map_err(|e| Miss(e.to_string()))?;
+        Ok(n)
+    }
+
+    /// POST a form with HTTP Basic credentials (an OAuth client-credentials
+    /// token request). Returns the JSON answer.
+    pub fn post_form(&self, url: &str, user: &str, secret: &str, body: &str) -> R<serde_json::Value> {
+        check_url(url)?;
+        #[cfg(feature = "replay")]
+        if let Some(dir) = &self.replay {
+            let r = self.replayed(dir, &format!("post:{url}"))?;
+            return serde_json::from_slice(&r.data).map_err(|_| Miss("invalid JSON".into()));
+        }
+        let auth = format!("Basic {}", b64_encode(format!("{user}:{secret}").as_bytes()));
+        let mut resp = self
+            .agent
+            .post(url)
+            .header("Authorization", &auth)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send(body.to_string())
+            .map_err(|e| Miss(short_err(&e)))?;
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().with_config().limit(1 << 20).read_to_string().map_err(|e| Miss(short_err(&e)))?;
+        if status >= 400 {
+            return miss(format!("HTTP {status}"));
+        }
+        serde_json::from_str(&text).map_err(|_| Miss("invalid JSON".into()))
+    }
+
     fn get_once(&self, start: &str, school: bool, limit: u64) -> R<Resp> {
+        self.get_once_h(start, school, limit, &[])
+    }
+
+    fn get_once_h(&self, start: &str, school: bool, limit: u64, headers: &[(&str, String)]) -> R<Resp> {
         #[cfg(feature = "replay")]
         if let Some(dir) = &self.replay {
             check_url(start)?;
             return self.replayed(dir, start);
         }
         let mut url = check_url(start)?;
+        let first_host = url.host_str().unwrap_or("").to_string();
         for _hop in 0..10 {
             let mut req = self.agent.get(url.as_str()).header("Accept-Encoding", "gzip");
+            if url.host_str() == Some(first_host.as_str()) {
+                for (k, v) in headers {
+                    req = req.header(*k, v.as_str());
+                }
+            }
             if school {
                 if let Some(jar) = &self.jar {
                     if let Some(h) = jar.borrow().header(&url) {
@@ -380,6 +473,43 @@ impl Client {
     }
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Decode standard base64, ignoring line breaks (GitHub wraps its content).
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            break;
+        }
+        let v = B64.iter().position(|x| *x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 fn short_err(e: &ureq::Error) -> String {
     let s = e.to_string();
     s.chars().take(120).collect()
@@ -477,6 +607,15 @@ mod tests {
         assert_eq!(site_of("https://www.nature.com/x"), "nature.com");
         assert_eq!(site_of("https://www.ox.ac.uk/x"), "ox.ac.uk");
         assert!(check_url("http://x.org").is_err());
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        assert_eq!(b64_encode(b"user:secret"), "dXNlcjpzZWNyZXQ=");
+        assert_eq!(b64_decode("aGVs\nbG8=").unwrap(), b"hello");
+        for s in ["", "a", "ab", "abc", "abcd"] {
+            assert_eq!(b64_decode(&b64_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
     }
 
     #[test]

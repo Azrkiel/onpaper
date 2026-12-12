@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::extract::{Doc, SUPP_TEXT, SUPP_URL};
 use crate::net::{miss, R};
-use crate::text::{joined, name_in, title_score, words};
+use crate::text::{joined, name_in, title_score, unglue_marks, unsmallcap, words};
 
 #[derive(Debug, Clone, Default)]
 pub struct Expect {
@@ -75,7 +75,12 @@ pub fn verify(doc: &Doc, ex: &Expect, url: &str) -> R<Evidence> {
     // Title, checked against the document's own title and its opening pages.
     let mut title_ok = None;
     if !ex.title.is_empty() {
-        let ts = title_score(&ex.title, &doc.title).max(title_score(&ex.title, &doc.first));
+        // Small-caps titles come out of pdftotext split ("G ENERATING"); score
+        // a rejoined reading too, alongside the text as printed.
+        let ts = [doc.title.as_str(), doc.first.as_str()]
+            .iter()
+            .flat_map(|t| [title_score(&ex.title, t), title_score(&ex.title, &unsmallcap(t))])
+            .fold(0.0, f64::max);
         ev.title_match = Some(round2(ts));
         let short = words(&ex.title).len() <= 4;
         title_ok = Some(ts >= if short { 1.0 } else { 0.9 });
@@ -85,7 +90,8 @@ pub fn verify(doc: &Doc, ex: &Expect, url: &str) -> R<Evidence> {
     let mut authors_ok = None;
     let names: Vec<&String> = ex.authors.iter().filter(|a| !words(a).is_empty()).take(5).collect();
     if !names.is_empty() {
-        let hay = joined(&format!("{} {}", doc.authors.join(" "), doc.first));
+        // Affiliation marks are often glued to surnames in PDF text ("Seff1").
+        let hay = joined(&unglue_marks(&format!("{} {}", doc.authors.join(" "), doc.first)));
         let found = names.iter().filter(|a| name_in(a, &hay)).count();
         ev.authors_found = Some(format!("{found}/{}", names.len()));
         authors_ok = Some(found >= names.len().min(2));
@@ -153,6 +159,20 @@ mod tests {
         let d = doc("Highly accurate protein structure prediction with AlphaFold\nJohn Jumper, Richard Evans", 62);
         assert!(verify(&d, &expect(), "https://example.org/x.pdf").unwrap_err().0.contains("page count"));
         assert!(verify(&d, &expect(), "https://x.org/MOESM1_ESM.pdf").is_err());
+    }
+
+    #[test]
+    fn accepts_glued_affiliations_and_small_caps() {
+        // arXiv 2502.09819 and 2411.06206 were rejected in the live test for these.
+        let ex = Expect {
+            title: "A Solver-Aided Hierarchical Language for LLM-Driven CAD Design".into(),
+            authors: vec!["Jones".into(), "Yavartanoo".into(), "Zhang".into()],
+            ..Default::default()
+        };
+        let d = doc("A S OLVER -A IDED H IERARCHICAL L ANGUAGE FOR LLM-D RIVEN CAD D ESIGN\nBenjamin T. Jones1 Mohsen Yavartanoo2,∗ Felix Hähnlein1 Zihan Zhang¹", 20);
+        let ev = verify(&d, &ex, "https://arxiv.org/pdf/2502.09819").unwrap();
+        assert_eq!(ev.authors_found.as_deref(), Some("3/3"));
+        assert!(ev.title_match.unwrap() >= 0.9);
     }
 
     #[test]

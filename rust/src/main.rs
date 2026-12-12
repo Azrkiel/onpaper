@@ -14,6 +14,7 @@
 //!
 //! Global: --db PATH (default ./papers.sqlite, or ONPAPER_DB).
 
+mod cites;
 mod db;
 mod extract;
 mod fetch;
@@ -23,9 +24,12 @@ mod mcp;
 mod meta;
 mod net;
 mod page;
+mod patents;
 mod refs;
 mod render;
+mod repos;
 mod search;
+mod standards;
 mod text;
 mod verify;
 
@@ -36,7 +40,7 @@ use serde_json::{json, Value};
 
 use net::{miss, Client, Miss, R};
 
-const USAGE: &str = "usage: onpaper [--db PATH] <search|fetch|find|read|refs|check|page|serve> ...
+const USAGE: &str = "usage: onpaper [--db PATH] <command> ...
   search QUERY [--limit N]          find papers in Crossref, DataCite and arXiv
   fetch REF [options]               retrieve, verify and index a paper (DOI, arXiv ID or URL)
   find QUERY [--limit N]            search the local index
@@ -45,6 +49,14 @@ const USAGE: &str = "usage: onpaper [--db PATH] <search|fetch|find|read|refs|che
   refs --text REFERENCE             resolve and verify one printed reference
   check REF                         retraction, correction and preprint status
   page URL [--render ENGINE]        index a non-paper page (registry, dataset, JS page)
+  cited-by REF [--limit N] [--since YEAR] [--query WORDS] [--sort recent|cited|relevance]
+                                    later papers that cite this one (OpenAlex, Semantic Scholar)
+  standard DESIGNATION [--refresh]  status and current edition of an ISO standard (ISO Open Data)
+  patents QUERY [--limit N] [--since YEAR]
+                                    search patents (needs a free EPO or PatentsView key)
+  patent NUMBER                     read and index one patent's abstract, claims and description
+  repos [QUERY] [--paper REF] [--limit N]
+                                    GitHub repositories, ranked by tie to the paper (read-only)
   serve [--http ADDR]               run as an MCP server (stdio by default)";
 
 #[derive(Default)]
@@ -66,6 +78,11 @@ pub struct Args {
     pub strict: bool,
     pub http: Option<String>,
     pub text: Option<String>,
+    pub since: Option<i64>,
+    pub query: Option<String>,
+    pub sort: Option<String>,
+    pub refresh: bool,
+    pub paper: Option<String>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -102,6 +119,11 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("strict") => a.strict = true,
             Long("http") => a.http = Some(p.value()?.string()?),
             Long("text") => a.text = Some(p.value()?.string()?),
+            Long("since") => a.since = Some(p.value()?.parse()?),
+            Long("query") => a.query = Some(p.value()?.string()?),
+            Long("sort") => a.sort = Some(p.value()?.string()?),
+            Long("refresh") => a.refresh = true,
+            Long("paper") => a.paper = Some(p.value()?.string()?),
             Short('h') | Long("help") => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -196,7 +218,10 @@ fn run(a: Args) -> R<i32> {
             let c = Client::new(None, &[])?;
             let r = match &a.text {
                 Some(t) => Ok(refs::resolve_text(&c, t)),
-                None => refs::refs(&c, &need("a DOI, arXiv ID or URL")?, limit(300)?),
+                None => {
+                    let dbc = db::open(&a.db).ok();
+                    refs::refs(&c, dbc.as_ref(), &need("a DOI, arXiv ID or URL")?, limit(300)?)
+                }
             };
             flush_notes(&c);
             print_json(&r?, true);
@@ -220,6 +245,52 @@ fn run(a: Args) -> R<i32> {
             let r = page::page(&c, &mut dbc, &o);
             flush_notes(&c);
             print_json(&r?, false);
+            Ok(0)
+        }
+        "cited-by" => {
+            let c = Client::new(None, &[])?;
+            let sort = a.sort.clone().unwrap_or_else(|| "recent".into());
+            if !["recent", "cited", "relevance"].contains(&sort.as_str()) {
+                return miss("--sort must be recent, cited or relevance");
+            }
+            let o = cites::Opts { limit: limit(25)?.min(200), since: a.since, query: a.query.clone(), sort };
+            let r = cites::cited_by(&c, &need("a DOI or arXiv ID")?, &o);
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "standard" => {
+            let c = Client::new(None, &[])?;
+            let r = standards::standard(&c, &a.db, &need("a standard designation such as \"ISO 10303-21\"")?, a.refresh);
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "patents" => {
+            let c = Client::new(None, &[])?;
+            let r = patents::search(&c, &need("search words")?, a.since, limit(10)?.min(100));
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "patent" => {
+            let c = Client::new(None, &[])?;
+            let mut dbc = db::open(&a.db)?;
+            let r = patents::patent(&c, &mut dbc, &need("a patent number such as US10984580B2")?, a.keep_raw.as_deref());
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "repos" => {
+            let c = Client::new(None, &[])?;
+            let dbc = db::open(&a.db).ok();
+            let q = a.positional.clone().unwrap_or_default();
+            if q.trim().is_empty() && a.paper.is_none() {
+                return miss("repos needs search words or --paper REF");
+            }
+            let r = repos::repos(&c, dbc.as_ref(), &q, a.paper.as_deref(), limit(5)?.min(20));
+            flush_notes(&c);
+            print_json(&r?, true);
             Ok(0)
         }
         "serve" => serve(&a),
@@ -258,6 +329,8 @@ pub fn render_doc(s: &db::Stored) -> String {
     }
     if s.kind == "page" {
         out.push_str("\nKind: web page (not peer reviewed)\n");
+    } else if s.kind == "patent" {
+        out.push_str("\nKind: patent (what the applicant claims; not peer reviewed)\n");
     }
     if let Some(status) = s.integrity.get("status").and_then(|x| x.as_str()) {
         if status != "no notices found" && !status.starts_with("not ") {

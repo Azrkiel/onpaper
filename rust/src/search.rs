@@ -20,6 +20,20 @@ pub struct Hit {
     /// reference carries its title whole, so 0.9 or more marks a confident match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_match: Option<f64>,
+    /// paper, preprint or dataset: what kind of source this is.
+    pub source_type: &'static str,
+}
+
+/// What kind of source a registry record is, from its registry and type.
+pub fn source_type_of(registry: &str, kind: &str) -> &'static str {
+    let k = kind.to_lowercase();
+    if registry.eq_ignore_ascii_case("arxiv") || k == "preprint" || k == "posted-content" {
+        "preprint"
+    } else if k == "dataset" || k == "software" {
+        "dataset"
+    } else {
+        "paper"
+    }
 }
 
 /// Below this share of its title in the query, a hit is a guess, not a match.
@@ -53,6 +67,7 @@ pub fn crossref_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "Crossref".into(),
                 kind: it["type"].as_str().unwrap_or("").into(),
+                source_type: "paper",
                 title_match: None,
             })
         })
@@ -78,6 +93,7 @@ pub fn datacite_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "DataCite".into(),
                 kind: a["types"]["resourceTypeGeneral"].as_str().unwrap_or("").into(),
+                source_type: "paper",
                 title_match: None,
             })
         })
@@ -132,6 +148,7 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
             authors: r.authors,
             registry: "arXiv".into(),
             kind: "preprint".into(),
+            source_type: "paper",
             title_match: None,
         });
     }
@@ -146,10 +163,14 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
                     authors: vec![it["authorString"].as_str().unwrap_or("").to_string()],
                     registry: "Europe PMC".into(),
                     kind: String::new(),
+                    source_type: "paper",
                     title_match: None,
                 });
             }
         }
+    }
+    for h in results.iter_mut() {
+        h.source_type = source_type_of(&h.registry, &h.kind);
     }
     let hits = rank(results, query, limit);
     if !hits.is_empty() && !hits.iter().any(|h| h.title_match.is_some_and(|m| m >= CONFIDENT)) {
@@ -162,11 +183,24 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
 }
 
 pub fn rank(mut results: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
+    let qlist = words(query);
     for it in results.iter_mut() {
-        let m = crate::text::title_score(&it.title, query);
+        let mut m = crate::text::title_score(&it.title, query);
+        // A short, generic title ("Text Generation", "CAD") can sit inside almost
+        // any query. Count it as found only when it appears as a phrase and is
+        // most of the query, or the query also names one of its authors.
+        let tw = words(&it.title).len();
+        if tw <= 4 && m >= CONFIDENT {
+            let phrase = title_matches(&it.title, query);
+            let hay = crate::text::joined(query);
+            let author = it.authors.iter().any(|a| crate::text::name_in(a, &hay));
+            if !phrase || (tw * 2 < qlist.len() && !author) {
+                m = m.min(0.6);
+            }
+        }
         it.title_match = Some((m * 100.0).round() / 100.0);
     }
-    let qwords: std::collections::HashSet<String> = words(query).into_iter().collect();
+    let qwords: std::collections::HashSet<String> = qlist.into_iter().collect();
     let key = |it: &Hit| {
         let tw: std::collections::HashSet<String> = words(&it.title).into_iter().collect();
         let aw: std::collections::HashSet<String> = words(&it.authors.join(" ")).into_iter().collect();
@@ -203,6 +237,7 @@ mod tests {
             authors: vec![a.into()],
             registry: "Crossref".into(),
             kind: String::new(),
+            source_type: "paper",
             title_match: None,
         };
         let r = rank(
@@ -218,6 +253,27 @@ mod tests {
     }
 
     #[test]
+    fn short_generic_titles_are_not_confident() {
+        let mk = |t: &str, a: &str| Hit {
+            title: t.into(),
+            doi: format!("10.1/{t}"),
+            year: Some(2020),
+            authors: vec![a.into()],
+            registry: "Crossref".into(),
+            kind: String::new(),
+            source_type: "paper",
+            title_match: None,
+        };
+        let r = rank(vec![mk("Text Generation", "Lee"), mk("CAD", "Kim")], "text-to-CAD generation", 5);
+        assert!(r.iter().all(|h| h.title_match.unwrap() < CONFIDENT), "{r:?}");
+        // A short title is still confident when the query is a reference naming its authors.
+        let r = rank(vec![mk("Layer normalization", "Ba")], "Ba JL, Kiros JR, Hinton GE. Layer normalization. arXiv preprint 2016", 5);
+        assert_eq!(r[0].title_match, Some(1.0));
+        let r = rank(vec![mk("DeepCAD", "Wu")], "DeepCAD", 5);
+        assert_eq!(r[0].title_match, Some(1.0));
+    }
+
+    #[test]
     fn near_miss_is_not_confident() {
         // FastQC has no registry record; a similar tool's paper must not pass as it.
         let hit = Hit {
@@ -227,6 +283,7 @@ mod tests {
             authors: vec!["Thrash".into()],
             registry: "Crossref".into(),
             kind: String::new(),
+            source_type: "paper",
             title_match: None,
         };
         let r = rank(vec![hit], "Andrews S. FastQC: a quality control tool for high throughput sequence data. 2010", 5);
