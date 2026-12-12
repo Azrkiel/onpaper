@@ -12,6 +12,10 @@ cargo build --release --no-default-features   # CLI only (about 4.5 MB)
 cargo build --release --features mcp-http     # adds MCP over streamable HTTP (about 6.2 MB)
 ```
 
+The Anna's Archive fallback is not in any build unless you ask for it with
+`--features annas-archive`, which adds `fetch --anna-base URL` and the `ANNA_BASE`
+variable. Copies found there have no verifiable provenance.
+
 Runtime dependency: Poppler's `pdftotext` and `pdfinfo` (`apt install poppler-utils`,
 `brew install poppler`). Everything else is pure Rust (rustls, scraper, roxmltree,
 bundled SQLite). Without Poppler, PDFs are refused and HTML/JATS still work.
@@ -61,6 +65,13 @@ HTTP (built with `--features mcp-http`): `onpaper serve --http 127.0.0.1:8765`,
 endpoint `http://127.0.0.1:8765/mcp`.
 
 Tools: `search`, `fetch`, `find`, `read`, `refs`, `check`, `page`.
+
+## Reading search results
+
+Each hit carries `title_match`, the share of its title found in order in the query.
+A printed reference contains its title whole, so 0.9 or more is a confident match.
+When no hit reaches 0.9, `search` adds a note that the results are guesses; check
+them before citing.
 
 ## Tests
 

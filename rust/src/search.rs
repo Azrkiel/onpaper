@@ -16,7 +16,14 @@ pub struct Hit {
     pub registry: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// Share of the hit's title found, in order, in the query (0..1). A printed
+    /// reference carries its title whole, so 0.9 or more marks a confident match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_match: Option<f64>,
 }
+
+/// Below this share of its title in the query, a hit is a guess, not a match.
+pub const CONFIDENT: f64 = 0.9;
 
 fn year_of(v: &Value) -> Option<i64> {
     match v {
@@ -46,6 +53,7 @@ pub fn crossref_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "Crossref".into(),
                 kind: it["type"].as_str().unwrap_or("").into(),
+                title_match: None,
             })
         })
         .collect()
@@ -70,6 +78,7 @@ pub fn datacite_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "DataCite".into(),
                 kind: a["types"]["resourceTypeGeneral"].as_str().unwrap_or("").into(),
+                title_match: None,
             })
         })
         .collect()
@@ -123,6 +132,7 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
             authors: r.authors,
             registry: "arXiv".into(),
             kind: "preprint".into(),
+            title_match: None,
         });
     }
     if results.is_empty() {
@@ -136,14 +146,26 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
                     authors: vec![it["authorString"].as_str().unwrap_or("").to_string()],
                     registry: "Europe PMC".into(),
                     kind: String::new(),
+                    title_match: None,
                 });
             }
         }
     }
-    rank(results, query, limit)
+    let hits = rank(results, query, limit);
+    if !hits.is_empty() && !hits.iter().any(|h| h.title_match.is_some_and(|m| m >= CONFIDENT)) {
+        c.note(
+            "search",
+            "no confident match: no result's full title appears in the query; treat these as guesses and check before citing",
+        );
+    }
+    hits
 }
 
 pub fn rank(mut results: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
+    for it in results.iter_mut() {
+        let m = crate::text::title_score(&it.title, query);
+        it.title_match = Some((m * 100.0).round() / 100.0);
+    }
     let qwords: std::collections::HashSet<String> = words(query).into_iter().collect();
     let key = |it: &Hit| {
         let tw: std::collections::HashSet<String> = words(&it.title).into_iter().collect();
@@ -157,7 +179,9 @@ pub fn rank(mut results: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
         };
         // Registry copies (JSTOR 10.2307) and components lose ties to the publisher record.
         let primary = !it.doi.starts_with("10.2307/") && it.kind != "component" && it.kind != "peer-review";
-        (overlap, (share * 1000.0) as i64, !aw.is_empty(), earliest, primary)
+        // A hit whose whole title is in the query outranks any partial overlap.
+        let confident = it.title_match.is_some_and(|m| m >= CONFIDENT);
+        (confident, overlap, (share * 1000.0) as i64, !aw.is_empty(), earliest, primary)
     };
     results.sort_by(|a, b| key(b).cmp(&key(a)));
     let mut seen = std::collections::HashSet::new();
@@ -179,6 +203,7 @@ mod tests {
             authors: vec![a.into()],
             registry: "Crossref".into(),
             kind: String::new(),
+            title_match: None,
         };
         let r = rank(
             vec![
@@ -189,5 +214,22 @@ mod tests {
             5,
         );
         assert_eq!(r[0].doi, "10.48550/arxiv.1706.03762");
+        assert_eq!(r[0].title_match, Some(1.0));
+    }
+
+    #[test]
+    fn near_miss_is_not_confident() {
+        // FastQC has no registry record; a similar tool's paper must not pass as it.
+        let hit = Hit {
+            title: "Quack: A quality assurance tool for high throughput sequence data".into(),
+            doi: "10.1/quack".into(),
+            year: Some(2017),
+            authors: vec!["Thrash".into()],
+            registry: "Crossref".into(),
+            kind: String::new(),
+            title_match: None,
+        };
+        let r = rank(vec![hit], "Andrews S. FastQC: a quality control tool for high throughput sequence data. 2010", 5);
+        assert!(r[0].title_match.unwrap() < CONFIDENT);
     }
 }

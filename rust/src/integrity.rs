@@ -34,10 +34,12 @@ fn label(r: u8) -> &'static str {
 }
 
 /// Notices that point at `doi`, found by asking Crossref which works update it.
-fn notices_pointing_at(c: &Client, doi: &str) -> Vec<Notice> {
+/// None when Crossref did not answer, so a failed lookup never reads as clean.
+fn notices_pointing_at(c: &Client, doi: &str) -> Option<Vec<Notice>> {
     let v = c.api(&format!("{CROSSREF}?filter=updates:{}&rows=20", enc(doi)));
+    let items = v["message"]["items"].as_array()?;
     let mut out = Vec::new();
-    for it in v["message"]["items"].as_array().into_iter().flatten() {
+    for it in items {
         let notice_doi = it["DOI"].as_str().unwrap_or("").to_lowercase();
         for u in it["update-to"].as_array().into_iter().flatten() {
             if u["DOI"].as_str().is_some_and(|d| d.eq_ignore_ascii_case(doi)) {
@@ -53,7 +55,7 @@ fn notices_pointing_at(c: &Client, doi: &str) -> Vec<Notice> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// A journal article matching a preprint's title and first author.
@@ -100,14 +102,23 @@ fn looks_like_notice(title: &str) -> bool {
 
 pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
     let mut notices: Vec<Notice> = rec.map(|r| r.updates.clone()).unwrap_or_default();
-    let mut checked = vec!["Crossref (publisher notices and Retraction Watch)"];
-    for n in notices_pointing_at(c, doi) {
-        if !notices.iter().any(|m| m.doi == n.doi && m.kind == n.kind) {
-            notices.push(n);
+    let mut checked = Vec::new();
+    let mut unreachable = Vec::new();
+    match notices_pointing_at(c, doi) {
+        Some(found) => {
+            checked.push("Crossref (publisher notices and Retraction Watch)");
+            for n in found {
+                if !notices.iter().any(|m| m.doi == n.doi && m.kind == n.kind) {
+                    notices.push(n);
+                }
+            }
         }
+        None => unreachable.push("Crossref"),
     }
     let oa = c.api(&format!("{OPENALEX}/https://doi.org/{}", doi_path(doi)));
-    if oa.is_object() {
+    if !oa.is_object() {
+        unreachable.push("OpenAlex");
+    } else {
         checked.push("OpenAlex");
         if oa["is_retracted"].as_bool() == Some(true) && !notices.iter().any(|n| rank(&n.kind) == 5) {
             notices.push(Notice { kind: "retraction".into(), doi: String::new(), source: "OpenAlex".into(), date: String::new() });
@@ -120,7 +131,13 @@ pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
     } else if title.starts_with("withdrawn") {
         worst = worst.max(4);
     }
-    let mut status = if worst == 0 { "no notices found".to_string() } else { label(worst).to_string() };
+    let mut status = if worst > 0 {
+        label(worst).to_string()
+    } else if checked.is_empty() {
+        "not checked (Crossref and OpenAlex unreachable)".to_string()
+    } else {
+        "no notices found".to_string()
+    };
     let mut flags: Vec<String> = Vec::new();
     if let Some(r) = rec {
         if let Some(target) = r.update_to.first() {
@@ -147,6 +164,9 @@ pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
             "date": n.date,
         })).collect::<Vec<_>>(),
     });
+    if !unreachable.is_empty() {
+        out["unreachable"] = json!(unreachable);
+    }
     if !flags.is_empty() {
         out["flags"] = json!(flags);
     }
@@ -161,7 +181,7 @@ pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
             });
             // A retracted published version taints the preprint too.
             if let Some((pd, _)) = &pv {
-                let pnotices = notices_pointing_at(c, pd);
+                let pnotices = notices_pointing_at(c, pd).unwrap_or_default();
                 if let Some(w) = pnotices.iter().map(|n| rank(&n.kind)).max() {
                     out["preprint"]["published_version_status"] = json!(label(w));
                 }
