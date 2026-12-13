@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::net::{Client, Miss, R};
-use crate::{cites, db, fetch, page, patents, refs, render, repos, search, standards};
+use crate::{catalogs, cites, db, fetch, page, patents, refs, render, repos, search};
 
 #[derive(Clone)]
 pub struct Onpaper {
@@ -98,10 +98,31 @@ pub struct CitedByReq {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct StandardReq {
-    /// Standard designation, such as "ISO 10303-21" or "ISO 2768-1:1989".
+    /// Standard designation, such as "ISO 2768-1:1989", "ASME Y14.5", "IEC 60204-1",
+    /// "GB/T 1182-2018", "DIN EN ISO 1101", "BS EN ISO 1101" or "NIST SP 800-53".
     pub designation: String,
-    /// Download the ISO Open Data file again even if the cached copy is recent.
+    /// Download cached catalogue lists (ISO Open Data, ASME and DIN sitemaps) again.
     pub refresh: Option<bool>,
+    /// The standard's title, needed for BSI standards that are not ISO or IEC adoptions.
+    pub title: Option<String>,
+    /// "obscura" (local) or "firecrawl" (hosted, needs FIRECRAWL_API_KEY), used only if an ASME page needs JavaScript.
+    pub render: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CitedStandardsReq {
+    /// Document id from fetch, page or find, or the DOI or URL it was stored under.
+    pub document: String,
+    /// Check at most this many standards (default 30).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct NistReq {
+    /// Words to look for in NIST technical publications.
+    pub query: String,
+    /// Number of publications, 1 to 100 (default 10).
+    pub limit: Option<usize>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -280,12 +301,39 @@ impl Onpaper {
         .await
     }
 
-    #[tool(description = "Look up an ISO standard in ISO's open metadata: title, edition, publication date, status (published, withdrawn, confirmed) and the edition that replaced a withdrawn one. The standard's text itself is sold by ISO and is not retrieved.")]
+    #[tool(description = "Edition and status of a standard from its body's own catalogue: ISO (open data), ASME, IEC, China's GB national standards, DIN, BSI and NIST. Paid standards are status-only: their text is sold and not retrieved. GB standards that are free to read and NIST publications say so. CEN is not queried (its site forbids automated access).")]
     async fn standard(&self, Parameters(r): Parameters<StandardReq>) -> Result<String, String> {
         let path = self.db.clone();
         blocking(move || {
             let c = client()?;
-            out(standards::standard(&c, &path, &r.designation, r.refresh.unwrap_or(false)), &c)
+            let o = catalogs::Opts {
+                refresh: r.refresh.unwrap_or(false),
+                engine: render::Engine::from_flags(r.render.as_deref().or(Some("none")), None).map_err(|e| e.0)?,
+                title: r.title,
+            };
+            out(catalogs::standard(&c, &path, &r.designation, &o), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Find the standard numbers cited in a stored document's text (ISO, ASME, IEC, GB, DIN, BS, EN, NIST, STEP APs) and check whether each is current. A mention is not a claim of conformance.")]
+    async fn cited_standards(&self, Parameters(r): Parameters<CitedStandardsReq>) -> Result<String, String> {
+        let path = self.db.clone();
+        blocking(move || {
+            let c = client()?;
+            let dbc = db::open(&path).map_err(|e| e.0)?;
+            let doc = crate::stored(&dbc, &r.document).map_err(|e| e.0)?;
+            let o = catalogs::Opts::default();
+            out(Ok(catalogs::cited_standards(&c, &path, &doc, r.limit.unwrap_or(30).clamp(1, 100), &o)), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Search NIST technical publications (Special Publications, reports, AMS, FIPS) through Crossref's records of NIST's series. NIST publications are free: read one in full with fetch and its DOI.")]
+    async fn nist(&self, Parameters(r): Parameters<NistReq>) -> Result<String, String> {
+        blocking(move || {
+            let c = client()?;
+            out(catalogs::nist_search(&c, &r.query, r.limit.unwrap_or(10).clamp(1, 100)), &c)
         })
         .await
     }

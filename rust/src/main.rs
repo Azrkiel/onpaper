@@ -14,6 +14,7 @@
 //!
 //! Global: --db PATH (default ./papers.sqlite, or ONPAPER_DB).
 
+mod catalogs;
 mod cites;
 mod db;
 mod extract;
@@ -51,7 +52,11 @@ const USAGE: &str = "usage: onpaper [--db PATH] <command> ...
   page URL [--render ENGINE]        index a non-paper page (registry, dataset, JS page)
   cited-by REF [--limit N] [--since YEAR] [--query WORDS] [--sort recent|cited|relevance]
                                     later papers that cite this one (OpenAlex, Semantic Scholar)
-  standard DESIGNATION [--refresh]  status and current edition of an ISO standard (ISO Open Data)
+  standard DESIGNATION [--refresh] [--title TITLE] [--render ENGINE]
+                                    edition and status from the body's own catalogue: ISO, ASME,
+                                    IEC, GB (China), DIN, BSI, NIST (CEN: robots.txt forbids)
+  cited-standards ID [--limit N]    find standard numbers in a stored document and check each
+  nist QUERY [--limit N]            search NIST technical publications (free full text: fetch DOI)
   patents QUERY [--limit N] [--since YEAR] [--country CN]
                                     search patents (needs a free EPO or PatentsView key)
   patent NUMBER                     read and index one patent's abstract, claims and description
@@ -170,6 +175,27 @@ pub fn fetch_opts(a: &Args, reference: String) -> R<fetch::FetchOpts> {
     })
 }
 
+/// Lookup options for `standard` and `cited-standards`. A renderer is used
+/// only when asked for, or when an obscura executable is installed.
+fn standard_opts(a: &Args) -> R<catalogs::Opts> {
+    Ok(catalogs::Opts {
+        refresh: a.refresh,
+        engine: render::Engine::from_flags(a.render.as_deref(), a.obscura.as_deref())?,
+        title: a.title.clone(),
+    })
+}
+
+/// A stored document by its id, or the latest one stored under a DOI or URL.
+pub fn stored(dbc: &rusqlite::Connection, r: &str) -> R<db::Stored> {
+    match r.trim().parse::<i64>() {
+        Ok(id) => db::read(dbc, id),
+        Err(_) => {
+            let ident = r.trim().trim_start_matches("https://doi.org/").to_lowercase();
+            db::latest(dbc, &ident)?.ok_or_else(|| Miss(format!("{r} is not in the local index; fetch it first")))
+        }
+    }
+}
+
 fn run(a: Args) -> R<i32> {
     let need = |what: &str| -> R<String> {
         a.positional.clone().ok_or_else(|| Miss(format!("{} needs {what}\n{USAGE}", a.cmd)))
@@ -263,7 +289,25 @@ fn run(a: Args) -> R<i32> {
         }
         "standard" => {
             let c = Client::new(None, &[])?;
-            let r = standards::standard(&c, &a.db, &need("a standard designation such as \"ISO 10303-21\"")?, a.refresh);
+            let o = standard_opts(&a)?;
+            let r = catalogs::standard(&c, &a.db, &need("a standard designation such as \"ISO 10303-21\" or \"ASME Y14.5\"")?, &o);
+            flush_notes(&c);
+            print_json(&r?, true);
+            Ok(0)
+        }
+        "cited-standards" => {
+            let c = Client::new(None, &[])?;
+            let o = standard_opts(&a)?;
+            let dbc = db::open(&a.db)?;
+            let doc = stored(&dbc, &need("a document id, DOI or URL from the local index")?)?;
+            let r = catalogs::cited_standards(&c, &a.db, &doc, limit(30)?, &o);
+            flush_notes(&c);
+            print_json(&r, true);
+            Ok(0)
+        }
+        "nist" => {
+            let c = Client::new(None, &[])?;
+            let r = catalogs::nist_search(&c, &need("search words")?, limit(10)?);
             flush_notes(&c);
             print_json(&r?, true);
             Ok(0)

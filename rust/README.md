@@ -34,7 +34,9 @@ onpaper [--db PATH] refs --text "printed reference"
 onpaper [--db PATH] check REF
 onpaper [--db PATH] page URL [--render obscura|firecrawl|none] [--obscura PATH]
 onpaper [--db PATH] cited-by REF [--limit N] [--since YEAR] [--query WORDS] [--sort recent|cited|relevance]
-onpaper [--db PATH] standard "ISO 10303-21" [--refresh]
+onpaper [--db PATH] standard "ASME Y14.5" [--refresh] [--title TITLE] [--render obscura|firecrawl]
+onpaper [--db PATH] cited-standards ID|DOI [--limit N]
+onpaper [--db PATH] nist QUERY [--limit N]
 onpaper [--db PATH] patents QUERY [--limit N] [--since YEAR] [--country CN]
 onpaper [--db PATH] patent US12265764B2
 onpaper [--db PATH] repos [QUERY] [--paper REF] [--limit N]
@@ -52,7 +54,8 @@ needs an Obscura binary on PATH or given with `--obscura`.
 ## Source types
 
 Every result says what kind of source it is in `source_type`: `paper`, `preprint`,
-`dataset`, `patent`, `standard`, `repository` or `page`. Only papers are peer reviewed.
+`dataset`, `patent`, `standard`, `report`, `repository` or `page`. Only papers are peer
+reviewed.
 
 - `cited-by` lists later work that cites a paper, merged from OpenAlex and Semantic
   Scholar, with `listed_by` showing which index found each one. Nothing is stored.
@@ -62,11 +65,27 @@ Every result says what kind of source it is in `source_type`: `paper`, `preprint
   (`--query "tolerance OR GD&T"`). OpenAlex searches abstracts and full text too, where
   tolerancing or standards work usually names its subject; `matched_in` says whether the
   words were in the title or only there (check those for relevance).
-- `standard` reads ISO's open catalogue (ISO Open Data, ODC-By 1.0, cached for 7 days next
-  to the database): title, edition, date, whether it is published, confirmed or withdrawn,
-  and what replaced a withdrawn edition. The standard's text is sold by ISO and is not
-  retrieved. Other bodies (ASME, ASTM, SAE, IEC, NIST) have no open catalogue; store their
-  pages with `page`.
+- `standard` reads the edition and status of a standard from its body's own catalogue.
+  Paid standards are **status only**: `access` says who sells the text, and onpaper never
+  retrieves it.
+
+  | Body | Source | Notes |
+  |---|---|---|
+  | ISO, ISO/IEC | ISO Open Data (ODC-By 1.0), cached 7 days next to the database | `STEP AP242` is read as ISO 10303-242 |
+  | ASME | the product data in asme.org catalogue pages, found through ASME's sitemap (cached 7 days) | editions, reaffirmation (`2018 (R2024)`), pages; `--render` only if a page arrives without its data |
+  | IEC | the IEC webstore's search API | every edition with its status (published or revised) |
+  | GB (China) | std.samr.gov.cn and the public reading service openstd.samr.gov.cn | current or withdrawn, mandatory or recommended, what it replaced, last review, adopted ISO/IEC standard, English title. `access` says whether the text is free to read in a browser; the service shows page images and gates downloads with a captcha, so onpaper links to it and does not retrieve the text. GB adoptions of ISO/IEC standards have no free text |
+  | DIN | DIN Media product pages, found through DIN Media's sitemaps (cached 7 days) | dated reference, status, pages |
+  | BSI | BSI Knowledge product pages, which are addressed by title | the title comes from ISO's or IEC's catalogue for BS EN ISO and BS EN IEC; give `--title` for others. A changed title can hide a newer edition |
+  | CEN (EN) | not queried: CEN's site disallows automated access in robots.txt | the status of the German adoption (DIN EN) is shown instead; `cited-standards` reads EN ISO as the ISO standard |
+  | NIST | Crossref's records of NIST's technical series (DOI prefix 10.6028) | revisions (`r4`, `r5`); free full text with `fetch DOI`. FIPS are `standard`; Special Publications, IRs, AMS and GCR reports are `report` |
+
+  ASTM, SAE, IEEE and other bodies are not covered; store their pages with `page`.
+- `cited-standards` finds standard designations in a stored document's text (ISO, IEC,
+  ASME, GB, DIN, BS, EN, NIST, FIPS, STEP application protocols), counts mentions, and looks
+  each one up as `standard` does. A mention is not a claim of conformance.
+- `nist` searches NIST's technical publications through Crossref; every hit is free to read
+  with `fetch`.
 - `patents` searches EPO Open Patent Services and USPTO PatentsView. `--country CN` keeps
   one office's publications (EPO indexes CNIPA's, with English titles and abstracts;
   PatentsView is US only). `patent` reads one patent's abstract, claims and description
@@ -112,7 +131,7 @@ HTTP (built with `--features mcp-http`): `onpaper serve --http 127.0.0.1:8765`,
 endpoint `http://127.0.0.1:8765/mcp`.
 
 Tools: `search`, `fetch`, `find`, `read`, `refs`, `check`, `page`, `cited_by`, `standard`,
-`patents`, `patent`, `repos`.
+`cited_standards`, `nist`, `patents`, `patent`, `repos`.
 
 ## Reading search results
 
