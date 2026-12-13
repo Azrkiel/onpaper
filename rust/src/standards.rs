@@ -255,16 +255,17 @@ pub fn lookup_in(path: &Path, designation: &str) -> R<Value> {
     Ok(v)
 }
 
-pub fn standard(c: &Client, db: &str, designation: &str, refresh: bool) -> R<Value> {
+/// An ISO or ISO/IEC standard from ISO's open catalogue data.
+pub fn iso(c: &Client, db: &str, designation: &str, refresh: bool) -> R<Value> {
     let (base, _) = split_designation(designation);
     if !base.starts_with("ISO") {
-        return miss(format!(
-            "{base}: only ISO and ISO/IEC standards have open catalogue data; for ASME, ASTM, SAE, IEC or NIST pages use `page URL` (stored as a web page)"
-        ));
+        return miss(format!("{base} is not an ISO designation"));
     }
     let (path, age) = ensure_dump(c, db, refresh)?;
     let mut v = lookup_in(&path, designation)?;
+    v["body"] = json!("ISO");
     v["catalogue_copy"] = json!(age);
+    v["access"] = json!("status only: the text is sold by ISO; onpaper does not retrieve it");
     Ok(v)
 }
 

@@ -468,7 +468,8 @@ impl Client {
         }
     }
 
-    /// POST JSON (used only for the opt-in Firecrawl renderer).
+    /// POST JSON: the opt-in Firecrawl renderer (with a bearer token) and
+    /// IEC's catalogue search (none).
     pub fn post_json(&self, url: &str, bearer: &str, body: &serde_json::Value) -> R<serde_json::Value> {
         check_url(url)?;
         // Benchmark replay: a rendered page is stored under "render:<page url>".
@@ -478,13 +479,11 @@ impl Client {
             let r = self.replayed(dir, &format!("render:{page}"))?;
             return Ok(serde_json::json!({"success": true, "data": {"rawHtml": String::from_utf8_lossy(&r.data)}}));
         }
-        let mut resp = self
-            .agent
-            .post(url)
-            .header("Authorization", &format!("Bearer {bearer}"))
-            .header("Content-Type", "application/json")
-            .send(body.to_string())
-            .map_err(|e| Miss(short_err(&e)))?;
+        let mut req = self.agent.post(url).header("Content-Type", "application/json");
+        if !bearer.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {bearer}"));
+        }
+        let mut resp = req.send(body.to_string()).map_err(|e| Miss(short_err(&e)))?;
         let status = resp.status().as_u16();
         let text = resp
             .body_mut()

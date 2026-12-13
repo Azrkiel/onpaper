@@ -950,6 +950,7 @@ name = "onpaper"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "flate2",
  "lexopt",
  "percent-encoding",
  "regex-lite",
