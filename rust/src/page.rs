@@ -655,7 +655,7 @@ fn read_generic(c: &Client, url: &str, engine: &Engine, rendered_by: &mut &'stat
     if shell || blocked {
         if matches!(engine, Engine::None) {
             if shell {
-                return miss("this page builds its content with JavaScript; rerun with --render obscura (local) or --render firecrawl (hosted)");
+                return miss("this page builds its content with JavaScript; rerun with --render lightpanda or --render obscura (local), or --render firecrawl (hosted)");
             }
             return check_page(&p, &p.raw).map(|_| p);
         }

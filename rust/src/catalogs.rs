@@ -2,9 +2,10 @@
 //! the edition and status from the body's own pages or API. Paid standards
 //! are status-only: their text is sold, and onpaper never retrieves it.
 //!
-//! - ASME: the product data embedded in asme.org catalogue pages, found
-//!   through ASME's sitemap; a JavaScript renderer is used only when a page
-//!   arrives without that data.
+//! - ASME: the product API its catalogue listing calls in the background
+//!   (current edition), then the data embedded in the catalogue page (earlier
+//!   editions). If the API fails, the page is found through ASME's sitemap,
+//!   and a JavaScript renderer is used only when a page lacks its data.
 //! - IEC: the webstore's own search API.
 //! - GB (China): std.samr.gov.cn (national standards information) and
 //!   openstd.samr.gov.cn (the public reading service).
@@ -30,6 +31,8 @@ use crate::text::clean;
 const MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 const ASME_SITEMAP: &str = "https://www.asme.org/sitemap.xml";
 const ASME_PAGE: &str = "https://www.asme.org/codes-standards/find-codes-standards/";
+const ASME_API: &str =
+    "https://www.asme.org/api/products?type=Codes-Standards&page=1&perPage=10&sortBy=relevance&sortByDir=desc&fullDesignator=";
 const IEC_API: &str = "https://webstore-search-api.iec.ch/api/search";
 const SAMR_QUERY: &str = "https://std.samr.gov.cn/gb/search/gbQueryPage";
 const SAMR_DETAIL: &str = "https://std.samr.gov.cn/gb/search/gbDetailed?id=";
@@ -356,6 +359,39 @@ pub fn asme_data(html: &str) -> Option<AsmeData> {
     })
 }
 
+/// The current edition from ASME's product API (the address its catalogue
+/// listing loads in the background), as catalogue data plus the page address.
+pub fn asme_api_data(v: &Value, base: &str) -> Option<(AsmeData, String)> {
+    let rows = v["results"].as_array()?;
+    let mut hits: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["FullDesignator"].as_str().is_some_and(|d| d.trim().eq_ignore_ascii_case(base)))
+        .collect();
+    hits.sort_by_key(|r| !r["IsPrimaryProduct"].as_bool().unwrap_or(false));
+    let r = hits.first()?;
+    let num = |k: &str| r[k].as_i64().or_else(|| r[k].as_str().and_then(|x| x.parse().ok())).filter(|y| *y > 0);
+    let year = num("DesignatorYear").or_else(|| num("DisplayYear"))?.to_string();
+    let label = match num("ReaffirmationYear") {
+        Some(ry) => format!("{year} (R{ry})"),
+        None => year.clone(),
+    };
+    let path = r["WebsiteProductGrouping"]["URL"].as_str().or(r["ProductURL"].as_str())?;
+    let path = path.split('?').next().unwrap_or(path);
+    let url = if path.starts_with("http") { path.to_string() } else { format!("https://www.asme.org{path}") };
+    let pages = r["Pages"].as_str().map(String::from).or_else(|| r["Pages"].as_i64().map(|p| p.to_string()));
+    Some((
+        AsmeData {
+            designator: r["FullDesignator"].as_str().unwrap_or(base).trim().to_string(),
+            title: r["Title"].as_str().unwrap_or("").to_string(),
+            editions: vec![year.clone()],
+            display: vec![(year.clone(), label)],
+            pages: pages.map(|p| vec![(year, p)]).unwrap_or_default(),
+            stabilized: None,
+        },
+        url,
+    ))
+}
+
 pub fn asme(c: &Client, db: &str, designation: &str, engine: &Engine, refresh: bool) -> R<Value> {
     let d = designation.trim_start_matches("ANSI/").trim_start_matches("ASME").trim();
     let (base, year) = with_year(d, '-');
@@ -363,6 +399,27 @@ pub fn asme(c: &Client, db: &str, designation: &str, engine: &Engine, refresh: b
     if base.len() < 3 {
         return miss("give an ASME designation such as ASME Y14.5 or ASME Y14.41-2019");
     }
+    // 1. ASME's product API: the current edition, without a page or a browser.
+    let api = c.api(&format!("{ASME_API}{}", enc(&base)));
+    let from_api = asme_api_data(&api, &base);
+    if let Some((current, url)) = &from_api {
+        // 2. Earlier editions are only in the catalogue page's embedded data.
+        let page = c.get(url, false).ok().and_then(|r| asme_data(&String::from_utf8_lossy(&r.data)));
+        let mut v = match page.filter(|a| a.designator.eq_ignore_ascii_case(&base)) {
+            Some(full) => asme_value(&full, &base, year.as_deref(), url),
+            None => {
+                let mut v = asme_value(current, &base, year.as_deref(), url);
+                v["note"] = json!("ASME's product API gives the current edition only; its catalogue page, which lists earlier editions, could not be read");
+                v
+            }
+        };
+        v["source"] = json!("ASME product API and catalogue page (asme.org)");
+        return Ok(v);
+    }
+    if !api["results"].is_array() {
+        c.note(ASME_API, "ASME's product API did not answer; using its sitemap and pages");
+    }
+    // 3. Fallback: find the page through ASME's sitemap; render it only if it lacks its data.
     let urls = cached_list(db, "asme_standards.txt", refresh, || {
         let r = c.get(ASME_SITEMAP, false)?;
         let all = locs(&String::from_utf8_lossy(&r.data));
@@ -410,7 +467,7 @@ pub fn asme(c: &Client, db: &str, designation: &str, engine: &Engine, refresh: b
     }
     if needs_js {
         return miss(format!(
-            "ASME's page for {base} arrived without its catalogue data; rerun with --render obscura (or firecrawl) to render it"
+            "ASME's page for {base} arrived without its catalogue data; rerun with --render lightpanda (or obscura, or firecrawl) to render it"
         ));
     }
     miss(format!("no ASME catalogue page names {base}"))
@@ -1029,6 +1086,23 @@ mod tests {
         assert_eq!(v["status"], "current edition (reaffirmed 2024)");
         assert_eq!(v["editions"][0]["pages"], "344");
         assert!(v["access"].as_str().unwrap().starts_with("status only"));
+    }
+
+    #[test]
+    fn asme_product_api() {
+        let v = serde_json::json!({"results": [
+            {"FullDesignator": "Y14.5.1", "DesignatorYear": 2019, "IsPrimaryProduct": true, "Title": "x", "ProductURL": "/a"},
+            {"FullDesignator": "Y14.5", "DesignatorYear": 2018, "ReaffirmationYear": 2024, "Pages": "344", "IsPrimaryProduct": true,
+             "Title": "Y14.5 - Dimensioning and Tolerancing", "ProductURL": "/codes-standards/find-codes-standards/y14-5-dimensioning-tolerancing?productKey=N00518",
+             "WebsiteProductGrouping": {"URL": "/codes-standards/find-codes-standards/y14-5-dimensioning-tolerancing"}}
+        ]});
+        let (a, url) = asme_api_data(&v, "Y14.5").unwrap();
+        assert_eq!(url, "https://www.asme.org/codes-standards/find-codes-standards/y14-5-dimensioning-tolerancing");
+        let out = asme_value(&a, "Y14.5", None, &url);
+        assert_eq!(out["current"], "ASME Y14.5-2018 (R2024)");
+        assert_eq!(out["status"], "current edition (reaffirmed 2024)");
+        assert_eq!(out["editions"][0]["pages"], "344");
+        assert!(asme_api_data(&v, "Y14.41").is_none());
     }
 
     #[test]

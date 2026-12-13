@@ -63,4 +63,4 @@ To compare the same URLs against Firecrawl Cloud, set `FIRECRAWL_API_KEY` locall
 
 ## Sources
 
-[Crossref API](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) · [DataCite API](https://support.datacite.org/docs/api) · [Europe PMC](https://europepmc.org/RestfulWebService) · [OpenAlex](https://developers.openalex.org/) · [Unpaywall](https://unpaywall.org/products/api) · [Obscura](https://github.com/h4ckf0r0day/obscura)
+[Crossref API](https://www.crossref.org/documentation/retrieve-metadata/rest-api/) · [DataCite API](https://support.datacite.org/docs/api) · [Europe PMC](https://europepmc.org/RestfulWebService) · [OpenAlex](https://developers.openalex.org/) · [Unpaywall](https://unpaywall.org/products/api) · [CORE](https://core.ac.uk/services/api) · [Obscura](https://github.com/h4ckf0r0day/obscura) · [Lightpanda](https://github.com/lightpanda-io/browser)

@@ -10,7 +10,7 @@ use std::time::Duration;
 use url::Url;
 
 pub const MAX_BYTES: u64 = 40 * 1024 * 1024;
-const UA: &str = "onpaper/0.2 (research paper retrieval; +https://github.com/Azrkiel/onpaper)";
+pub const UA: &str = "onpaper/0.2 (research paper retrieval; +https://github.com/Azrkiel/onpaper)";
 
 /// A source could not supply usable data. The message is user-facing.
 #[derive(Debug, Clone)]
@@ -249,7 +249,13 @@ impl Client {
         // Rate limits (429) get a longer, growing wait than other transient errors.
         let tries = 3;
         for attempt in 0..tries {
-            match self.get_once(url, school, limit) {
+            // CORE's key, when set, goes to api.core.ac.uk only.
+            let auth: Vec<(&str, String)> = url::Url::parse(url)
+                .ok()
+                .and_then(|u| crate::core_ac::auth_header(u.host_str().unwrap_or("")))
+                .into_iter()
+                .collect();
+            match self.get_once_h(url, school, limit, &auth) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     let limited = e.0 == "HTTP 429";
@@ -372,10 +378,6 @@ impl Client {
             return miss(format!("HTTP {status}"));
         }
         serde_json::from_str(&text).map_err(|_| Miss("invalid JSON".into()))
-    }
-
-    fn get_once(&self, start: &str, school: bool, limit: u64) -> R<Resp> {
-        self.get_once_h(start, school, limit, &[])
     }
 
     fn get_once_h(&self, start: &str, school: bool, limit: u64, headers: &[(&str, String)]) -> R<Resp> {
