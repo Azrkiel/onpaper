@@ -4,18 +4,19 @@
 //!   onpaper search QUERY [--limit N]
 //!   onpaper fetch REF [--title T] [--cookies FILE --cookie-host HOST]... [--library-proxy TPL]
 //!                     [--local-pdf FILE] [--email ADDR] [--obscura PATH]
-//!                     [--render obscura|firecrawl|none] [--strict] [--keep-raw DIR]
+//!                     [--render lightpanda|obscura|firecrawl|none] [--strict] [--keep-raw DIR]
 //!   onpaper find QUERY [--limit N]
 //!   onpaper read ID
 //!   onpaper refs REF [--limit N]
 //!   onpaper check REF
-//!   onpaper page URL [--render obscura|firecrawl|none] [--obscura PATH] [--keep-raw DIR]
+//!   onpaper page URL [--render lightpanda|obscura|firecrawl|none] [--obscura PATH] [--keep-raw DIR]
 //!   onpaper serve [--http ADDR]
 //!
 //! Global: --db PATH (default ./papers.sqlite, or ONPAPER_DB).
 
 mod catalogs;
 mod cites;
+mod core_ac;
 mod db;
 mod extract;
 mod fetch;
@@ -56,6 +57,7 @@ const USAGE: &str = "usage: onpaper [--db PATH] <command> ...
                                     edition and status from the body's own catalogue: ISO, ASME,
                                     IEC, GB (China), DIN, BSI, NIST (CEN: robots.txt forbids)
   cited-standards ID [--limit N]    find standard numbers in a stored document and check each
+  core QUERY [--limit N]            search CORE's open-access copies (full text needs CORE_API_KEY)
   nist QUERY [--limit N]            search NIST technical publications (free full text: fetch DOI)
   patents QUERY [--limit N] [--since YEAR] [--country CN]
                                     search patents (needs a free EPO or PatentsView key)
@@ -303,6 +305,13 @@ fn run(a: Args) -> R<i32> {
             let r = catalogs::cited_standards(&c, &a.db, &doc, limit(30)?, &o);
             flush_notes(&c);
             print_json(&r, true);
+            Ok(0)
+        }
+        "core" => {
+            let c = Client::new(None, &[])?;
+            let r = core_ac::search(&c, &need("search words")?, limit(10)?);
+            flush_notes(&c);
+            print_json(&r?, true);
             Ok(0)
         }
         "nist" => {

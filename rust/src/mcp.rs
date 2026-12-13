@@ -34,7 +34,7 @@ pub struct FetchReq {
     pub reference: String,
     /// Expected title, if the reference has no registry record.
     pub title: Option<String>,
-    /// JavaScript renderer for pages that need one: "obscura" (local) or "firecrawl" (hosted, needs FIRECRAWL_API_KEY).
+    /// JavaScript renderer for pages that need one: "lightpanda" or "obscura" (local), or "firecrawl" (hosted, needs FIRECRAWL_API_KEY).
     pub render: Option<String>,
     /// Refuse to store retracted or withdrawn papers.
     pub strict: Option<bool>,
@@ -78,7 +78,7 @@ pub struct CheckReq {
 pub struct PageReq {
     /// HTTPS URL of a non-paper page: trial registry, chemical record, PubMed abstract, dataset, thesis, news or app page.
     pub url: String,
-    /// "obscura" (local) or "firecrawl" (hosted, needs FIRECRAWL_API_KEY) for JavaScript-only pages.
+    /// "lightpanda" or "obscura" (local), or "firecrawl" (hosted, needs FIRECRAWL_API_KEY) for JavaScript-only pages.
     pub render: Option<String>,
 }
 
@@ -105,7 +105,7 @@ pub struct StandardReq {
     pub refresh: Option<bool>,
     /// The standard's title, needed for BSI standards that are not ISO or IEC adoptions.
     pub title: Option<String>,
-    /// "obscura" (local) or "firecrawl" (hosted, needs FIRECRAWL_API_KEY), used only if an ASME page needs JavaScript.
+    /// "lightpanda" or "obscura" (local), or "firecrawl" (hosted, needs FIRECRAWL_API_KEY), used only if an ASME page needs JavaScript.
     pub render: Option<String>,
 }
 
@@ -114,6 +114,14 @@ pub struct CitedStandardsReq {
     /// Document id from fetch, page or find, or the DOI or URL it was stored under.
     pub document: String,
     /// Check at most this many standards (default 30).
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CoreReq {
+    /// Search words, or CORE's query syntax such as doi:"10.1000/xyz" or title:"…".
+    pub query: String,
+    /// Number of works, 1 to 100 (default 10).
     pub limit: Option<usize>,
 }
 
@@ -325,6 +333,15 @@ impl Onpaper {
             let doc = crate::stored(&dbc, &r.document).map_err(|e| e.0)?;
             let o = catalogs::Opts::default();
             out(Ok(catalogs::cited_standards(&c, &path, &doc, r.limit.unwrap_or(30).clamp(1, 100), &o)), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Search CORE's open-access copies of papers (from repositories and journals): title, authors, DOI, providers and where to read each. Full text needs a free CORE_API_KEY; without one, the repository copies CORE lists are given. Read one with fetch.")]
+    async fn core(&self, Parameters(r): Parameters<CoreReq>) -> Result<String, String> {
+        blocking(move || {
+            let c = client()?;
+            out(crate::core_ac::search(&c, &r.query, r.limit.unwrap_or(10).clamp(1, 100)), &c)
         })
         .await
     }

@@ -227,6 +227,11 @@ fn late_candidates(c: &Client, o: &FetchOpts, doi: &str) -> Vec<Cand> {
             }
         }
     }
+    // CORE: its own copy through the API (with CORE_API_KEY), and the repository copies it lists.
+    for (u, from_api) in crate::core_ac::candidates(c, doi) {
+        let source = if from_api { "CORE" } else { "CORE (repository copy)" };
+        out.push(Cand { source: source.into(), url: u, school: false, vor: false });
+    }
     let v = c.api(&format!("{}/https://doi.org/{}", meta::OPENALEX, doi_path(doi)));
     for loc in v["locations"].as_array().into_iter().flatten().take(12) {
         if loc["is_oa"].as_bool() == Some(true) {
