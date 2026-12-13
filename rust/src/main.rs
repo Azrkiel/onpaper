@@ -52,7 +52,7 @@ const USAGE: &str = "usage: onpaper [--db PATH] <command> ...
   cited-by REF [--limit N] [--since YEAR] [--query WORDS] [--sort recent|cited|relevance]
                                     later papers that cite this one (OpenAlex, Semantic Scholar)
   standard DESIGNATION [--refresh]  status and current edition of an ISO standard (ISO Open Data)
-  patents QUERY [--limit N] [--since YEAR]
+  patents QUERY [--limit N] [--since YEAR] [--country CN]
                                     search patents (needs a free EPO or PatentsView key)
   patent NUMBER                     read and index one patent's abstract, claims and description
   repos [QUERY] [--paper REF] [--limit N]
@@ -81,6 +81,7 @@ pub struct Args {
     pub since: Option<i64>,
     pub query: Option<String>,
     pub sort: Option<String>,
+    pub country: Option<String>,
     pub refresh: bool,
     pub paper: Option<String>,
 }
@@ -122,6 +123,7 @@ fn parse() -> Result<Args, lexopt::Error> {
             Long("since") => a.since = Some(p.value()?.parse()?),
             Long("query") => a.query = Some(p.value()?.string()?),
             Long("sort") => a.sort = Some(p.value()?.string()?),
+            Long("country") => a.country = Some(p.value()?.string()?),
             Long("refresh") => a.refresh = true,
             Long("paper") => a.paper = Some(p.value()?.string()?),
             Short('h') | Long("help") => {
@@ -268,7 +270,7 @@ fn run(a: Args) -> R<i32> {
         }
         "patents" => {
             let c = Client::new(None, &[])?;
-            let r = patents::search(&c, &need("search words")?, a.since, limit(10)?.min(100));
+            let r = patents::search(&c, &need("search words")?, a.since, a.country.as_deref(), limit(10)?.min(100));
             flush_notes(&c);
             print_json(&r?, true);
             Ok(0)
@@ -331,6 +333,11 @@ pub fn render_doc(s: &db::Stored) -> String {
         out.push_str("\nKind: web page (not peer reviewed)\n");
     } else if s.kind == "patent" {
         out.push_str("\nKind: patent (what the applicant claims; not peer reviewed)\n");
+        for key in ["status", "translation"] {
+            if let Some(v) = s.meta.get(key).and_then(|x| x.as_str()) {
+                out.push_str(&format!("\n{}{}: {v}\n", key[..1].to_uppercase(), &key[1..]));
+            }
+        }
     }
     if let Some(status) = s.integrity.get("status").and_then(|x| x.as_str()) {
         if status != "no notices found" && !status.starts_with("not ") {
@@ -356,6 +363,8 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let contact = a.email.clone().or_else(|| env("ONPAPER_EMAIL"));
+    net::set_contact(contact.as_deref());
     match run(a) {
         Ok(code) => std::process::exit(code),
         Err(e) => {

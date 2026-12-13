@@ -106,10 +106,11 @@ pub fn title_score(title: &str, text: &str) -> f64 {
         return 1.0;
     }
     let n = tw.len();
-    let anchors: Vec<&String> = tw.iter().take(3).collect();
+    // Any title word can start the window: "A dual-head framework for
+    // text-to-CAD generation" overlaps a query only from its fifth word.
     let mut best = 0usize;
     for (i, w) in xw.iter().enumerate() {
-        if !anchors.contains(&w) {
+        if !tw.contains(w) {
             continue;
         }
         let lo = i.saturating_sub(3);

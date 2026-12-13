@@ -300,22 +300,55 @@ pub fn paper_ctx(c: &Client, db: Option<&rusqlite::Connection>, reference: &str)
     Ok(p)
 }
 
-fn family(name: &str) -> String {
-    name.split([',', ' '])
-        .filter(|s| !s.is_empty())
-        .max_by_key(|s| s.len())
-        .unwrap_or("")
-        .to_lowercase()
+/// (family name, given names) from "Given Family", "Family, Given" or "Family".
+fn split_name(name: &str) -> (String, Vec<String>) {
+    let lower = name.to_lowercase();
+    let (fam, given) = match lower.split_once(',') {
+        Some((f, g)) => (f.trim().to_string(), g.to_string()),
+        None => {
+            let mut parts: Vec<&str> = lower.split_whitespace().collect();
+            let f = parts.pop().unwrap_or("").to_string();
+            (f, parts.join(" "))
+        }
+    };
+    let alnum = |x: &str| x.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    (
+        alnum(&fam),
+        given.split([' ', '-', '.']).map(alnum).filter(|g| !g.is_empty()).collect(),
+    )
 }
 
+/// Whether a GitHub owner is one of the paper's authors. The profile name is
+/// compared word for word, at any length (Wu, Li and Xu are family names
+/// too). The login is compared as text: a family name of four or more letters
+/// anywhere in it, a shorter one only joined to a given name ("rundiwu",
+/// "chriswu1997"). A match only lifts a repository's tier together with other
+/// evidence (the paper links it, it cites the paper, or it carries its name).
 pub fn owner_matches(owner: &str, owner_name: &str, authors: &[String]) -> bool {
-    let login = owner.to_lowercase();
+    let login: String = owner.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
     let name = joined(owner_name);
-    authors
-        .iter()
-        .map(|a| family(a))
-        .filter(|f| f.chars().count() >= 4)
-        .any(|f| login.contains(&f) || name.split(' ').any(|w| w == f))
+    let name_words: Vec<&str> = name.split(' ').filter(|w| !w.is_empty()).collect();
+    authors.iter().any(|a| {
+        let (f, given) = split_name(a);
+        let n = f.chars().count();
+        if n < 2 {
+            return false;
+        }
+        if name_words.contains(&f.as_str())
+            && (given.is_empty() || given.iter().any(|g| name_words.iter().any(|w| w.starts_with(&g[..1]))))
+        {
+            return true;
+        }
+        if n >= 4 {
+            return login.contains(&f);
+        }
+        // Short family names: "rundiwu", "wurundi", "chriswu1997", not "awu".
+        let bare = login.trim_end_matches(|c: char| c.is_ascii_digit());
+        let letters = |x: &str| x.chars().count() >= 3 && x.chars().all(|c| c.is_alphabetic());
+        given.iter().any(|g| login.contains(&format!("{g}{f}")) || login.contains(&format!("{f}{g}")))
+            || bare.strip_suffix(f.as_str()).is_some_and(letters)
+            || bare.strip_prefix(f.as_str()).is_some_and(letters)
+    })
 }
 
 fn signals_from(
@@ -614,8 +647,9 @@ pub fn repos(
         let mut readme_check = Value::Null;
         if let Some(p) = &ctx {
             let rl = readme.to_lowercase();
+            let desc = v["description"].as_str().unwrap_or("");
             let cites = p.ids.iter().any(|id| rl.contains(id.as_str()))
-                || (!p.title.is_empty() && title_matches(&p.title, &readme));
+                || (!p.title.is_empty() && (title_matches(&p.title, &readme) || title_matches(&p.title, desc)));
             if !p.authors.is_empty() && !owner.is_empty() {
                 let owner_name = owners
                     .entry(owner.clone())
@@ -644,7 +678,7 @@ pub fn repos(
                 short.is_some_and(|sn| name.rsplit('/').next().is_some_and(|r| alnum(r) == sn));
             if tier > 1 && owner_match && (cites || tier == 3 || named) {
                 tie = if cites {
-                    "its README cites the paper and an author owns it"
+                    "its README or description cites the paper and an author owns it"
                 } else if tier == 3 {
                     "the paper links it and an author owns it"
                 } else {
@@ -654,7 +688,7 @@ pub fn repos(
                 tier = 1;
             } else if tier > 2 && cites {
                 tier = 2;
-                tie = "its README cites the paper".into();
+                tie = "its README or description cites the paper".into();
             }
             if !p.text.is_empty() && !readme.is_empty() {
                 readme_check = check_readme(&readme, &p.text);
@@ -762,7 +796,13 @@ mod tests {
 
     #[test]
     fn owners_and_order() {
-        assert!(owner_matches("ChrisWu1997", "Rundi Wu", &["Wu".into(), "Xiao".into()]) == false);
+        // DeepCAD's first author, Rundi Wu: short family names count too.
+        assert!(owner_matches("ChrisWu1997", "Rundi Wu", &["Wu".into(), "Xiao".into()]));
+        assert!(owner_matches("rundiwu", "", &["Wu".into()]));
+        assert!(owner_matches("x", "Rundi Wu", &["Rundi Wu".into()]));
+        assert!(!owner_matches("awu", "", &["Wu".into()]));
+        assert!(!owner_matches("williams", "", &["Li".into()]));
+        assert!(!owner_matches("x", "Wei Li", &["Rundi Li".into()]));
         assert!(owner_matches("mkhan-lab", "", &["Khan".into()]));
         assert!(owner_matches(
             "someone",

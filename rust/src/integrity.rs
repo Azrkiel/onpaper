@@ -60,16 +60,25 @@ fn notices_pointing_at(c: &Client, doi: &str) -> Option<Vec<Notice>> {
 
 /// A journal article matching a preprint's title and first author.
 pub fn published_version(c: &Client, pre: &Record) -> Option<(String, &'static str)> {
+    published_version_lookup(c, pre).ok().flatten()
+}
+
+/// As `published_version`, but `Err(())` when Crossref could not be asked,
+/// so "none found" is not reported when nothing was checked.
+pub fn published_version_lookup(c: &Client, pre: &Record) -> Result<Option<(String, &'static str)>, ()> {
     if let Some(d) = pre.preprint_of.first() {
-        return Some((d.clone(), "registry relation"));
+        return Ok(Some((d.clone(), "registry relation")));
     }
     if pre.title.split_whitespace().count() < 3 {
-        return None;
+        return Ok(None);
     }
     let v = c.api(&format!(
         "{CROSSREF}?query.bibliographic={}&filter=type:journal-article,type:proceedings-article&rows=10",
         enc(&pre.title)
     ));
+    if !v["message"]["items"].is_array() {
+        return Err(());
+    }
     let first = pre.authors.first().map(|a| a.to_lowercase()).unwrap_or_default();
     let mut near: Option<(f64, String)> = None;
     for it in v["message"]["items"].as_array().into_iter().flatten() {
@@ -88,7 +97,7 @@ pub fn published_version(c: &Client, pre: &Record) -> Option<(String, &'static s
         }
         let sim = title_similarity(&pre.title, &r.title);
         if sim >= 0.95 {
-            return Some((r.doi, "title and first-author match"));
+            return Ok(Some((r.doi, "title and first-author match")));
         }
         // Titles are often reworded slightly on publication ("Models" becomes
         // "Designs"). Accept a close title only when most of the author list
@@ -99,7 +108,7 @@ pub fn published_version(c: &Client, pre: &Record) -> Option<(String, &'static s
             near = Some((sim, r.doi));
         }
     }
-    near.map(|(_, doi)| (doi, "close title and most authors match"))
+    Ok(near.map(|(_, doi)| (doi, "close title and most authors match")))
 }
 
 fn looks_like_notice(title: &str) -> bool {
@@ -185,10 +194,15 @@ pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
     }
     if let Some(r) = rec {
         if r.is_preprint {
-            let pv = published_version(c, r);
+            let looked = published_version_lookup(c, r);
+            let pv = looked.clone().ok().flatten();
             out["preprint"] = json!({
                 "is_preprint": true,
-                "published_version": pv.as_ref().map(|(d, _)| doi_link(d)),
+                "published_version": match &looked {
+                    Ok(Some((d, _))) => json!(doi_link(d)),
+                    Ok(None) => Value::Null,
+                    Err(()) => json!("unknown (Crossref unreachable)"),
+                },
                 "matched_by": pv.as_ref().map(|(_, how)| *how),
                 "journal_ref": if r.journal_ref.is_empty() { Value::Null } else { json!(r.journal_ref) },
             });

@@ -31,6 +31,13 @@ pub struct Citing {
     pub cited_by: Option<i64>,
     pub source_type: &'static str,
     pub listed_by: Vec<&'static str>,
+    /// With --query: where the words were found ("title", or "abstract or
+    /// full text" when only OpenAlex's search matched them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_in: Option<&'static str>,
+    /// Returned by an OpenAlex search for the query words.
+    #[serde(skip)]
+    pub search_hit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +105,8 @@ pub fn openalex_hits(v: &Value) -> Vec<Citing> {
                     "paper"
                 },
                 listed_by: vec!["OpenAlex"],
+                matched_in: None,
+                search_hit: false,
                 title,
                 doi,
                 arxiv,
@@ -136,6 +145,8 @@ pub fn s2_hits(v: &Value) -> Vec<Citing> {
                     "paper"
                 },
                 listed_by: vec!["Semantic Scholar"],
+                matched_in: None,
+                search_hit: false,
                 title,
                 doi: if doi.is_empty() && !arxiv.is_empty() {
                     format!("10.48550/arxiv.{}", arxiv.to_lowercase())
@@ -146,6 +157,45 @@ pub fn s2_hits(v: &Value) -> Vec<Citing> {
             })
         })
         .collect()
+}
+
+/// Query alternatives: "a b OR c" is (a and b) or c. Each typed term keeps
+/// its parts together, so "GD&T" must appear as "GD" then "T". Quotes are
+/// ignored.
+fn query_groups(q: &str) -> Vec<Vec<Vec<String>>> {
+    q.split(" OR ")
+        .map(|g| {
+            g.replace('"', " ")
+                .split_whitespace()
+                .map(words)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|g| !g.is_empty())
+        .collect()
+}
+
+/// One query word against one title word. Longer words match as prefixes;
+/// short ones ("ISO", "GD") only whole, so
+/// they do not match "IsoGAN".
+fn word_hit(q: &str, t: &str) -> bool {
+    if q.chars().count() <= 3 {
+        return t == q;
+    }
+    // A light stem, so "tolerance" also finds "tolerancing" and "tolerances".
+    let stem = q.strip_suffix("es").or_else(|| q.strip_suffix('s')).or_else(|| q.strip_suffix('e')).filter(|s| s.chars().count() >= 4).unwrap_or(q);
+    t.starts_with(stem)
+}
+
+/// Every term of some group appears in the title, its parts consecutive.
+fn title_has(groups: &[Vec<Vec<String>>], title: &str) -> bool {
+    let tw = words(title);
+    groups.iter().any(|g| {
+        g.iter().all(|term| {
+            tw.windows(term.len())
+                .any(|win| term.iter().zip(win).all(|(q, t)| word_hit(q, t)))
+        })
+    })
 }
 
 /// Merge lists from both indexes, filter and sort.
@@ -162,6 +212,7 @@ pub fn merge(lists: Vec<Vec<Citing>>, o: &Opts) -> Vec<Citing> {
                     }
                 }
                 prev.cited_by = prev.cited_by.max(c.cited_by);
+                prev.search_hit |= c.search_hit;
                 if prev.year.is_none() {
                     prev.year = c.year;
                 }
@@ -172,28 +223,64 @@ pub fn merge(lists: Vec<Vec<Citing>>, o: &Opts) -> Vec<Citing> {
             }
         }
     }
-    let qw: Vec<String> = o.query.as_deref().map(words).unwrap_or_default();
+    let groups = o.query.as_deref().map(query_groups).unwrap_or_default();
     let mut out: Vec<Citing> = order
         .into_iter()
         .filter_map(|k| by.remove(&k))
         .filter(|c| o.since.is_none_or(|s| c.year.is_some_and(|y| y >= s)))
-        .filter(|c| {
-            // Every query word in the title: the indexes' own full-text match
-            // reaches abstracts too, so the filter here only tightens.
-            qw.is_empty() || {
-                let tw = words(&c.title);
-                qw.iter()
-                    .all(|w| tw.iter().any(|t| t.starts_with(w.as_str())))
+        .filter_map(|mut c| {
+            if groups.is_empty() {
+                return Some(c);
+            }
+            // A title match is checked here; OpenAlex's own search also reaches
+            // abstracts and full text, which is where tolerancing or standards
+            // work usually names its subject. Semantic Scholar's list has no
+            // search, so its entries need the words in the title.
+            if title_has(&groups, &c.title) {
+                c.matched_in = Some("title");
+                Some(c)
+            } else if c.search_hit {
+                c.matched_in = Some("abstract or full text (OpenAlex search; check relevance)");
+                Some(c)
+            } else {
+                None
             }
         })
         .collect();
-    let rel = |c: &Citing| -> usize { qw.iter().filter(|w| words(&c.title).contains(w)).count() };
+    let flat: Vec<String> = groups.concat().concat();
+    let rel = |c: &Citing| -> (bool, usize) {
+        (c.matched_in == Some("title"), flat.iter().filter(|w| words(&c.title).contains(w)).count())
+    };
     match o.sort.as_str() {
         "cited" => out.sort_by(|a, b| b.cited_by.cmp(&a.cited_by)),
         "relevance" => out.sort_by(|a, b| rel(b).cmp(&rel(a)).then(b.cited_by.cmp(&a.cited_by))),
         _ => out.sort_by(|a, b| b.year.cmp(&a.year).then(b.cited_by.cmp(&a.cited_by))),
     }
     out.truncate(o.limit);
+    out
+}
+
+/// The DOIs of every version of a work: the one asked for, its published
+/// version if it is a preprint, and its preprints if it is published.
+/// Citation indexes keep versions apart, so each is counted.
+fn versions(c: &Client, doi: &str, rec: Option<&meta::Record>) -> Vec<(String, &'static str)> {
+    let mut out = vec![(doi.to_lowercase(), "asked")];
+    let add = |d: &str, role: &'static str, out: &mut Vec<(String, &'static str)>| {
+        let d = d.to_lowercase();
+        if !d.is_empty() && !out.iter().any(|(x, _)| *x == d) {
+            out.push((d, role));
+        }
+    };
+    if let Some(r) = rec {
+        if r.is_preprint {
+            if let Some((d, _)) = crate::integrity::published_version(c, r) {
+                add(&d, "published version", &mut out);
+            }
+        }
+        for d in &r.has_preprint {
+            add(d, "preprint", &mut out);
+        }
+    }
     out
 }
 
@@ -207,14 +294,23 @@ pub fn cited_by(c: &Client, reference: &str, o: &Opts) -> R<Value> {
     let mut checked = Vec::new();
     let mut total: Option<i64> = None;
 
-    // OpenAlex: find the work, then the works whose reference lists include it.
-    let w = c.api(&format!(
-        "{OPENALEX}/https://doi.org/{}?select=id,cited_by_count",
-        doi_path(&t.doi)
-    ));
-    if let Some(id) = w["id"].as_str().and_then(|u| u.rsplit('/').next()) {
-        total = w["cited_by_count"].as_i64();
-        let mut filter = format!("cites:{id}");
+    // OpenAlex: find each version of the work, then the works whose reference
+    // lists include any of them.
+    let mut ids: Vec<String> = Vec::new();
+    let mut per_version = Vec::new();
+    for (d, role) in versions(c, &t.doi, rec.as_ref()) {
+        let w = c.api(&format!("{OPENALEX}/https://doi.org/{}?select=id,cited_by_count", doi_path(&d)));
+        if let Some(id) = w["id"].as_str().and_then(|u| u.rsplit('/').next()) {
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
+                per_version.push(json!({"doi": doi_link(&d), "version": role, "openalex_cited_by": w["cited_by_count"]}));
+            }
+        }
+    }
+    let mut matching: Option<i64> = None;
+    if !ids.is_empty() {
+        let cites = format!("cites:{}", ids.join("|"));
+        let mut filter = cites.clone();
         if let Some(s) = o.since {
             filter.push_str(&format!(",from_publication_date:{s}-01-01"));
         }
@@ -234,7 +330,25 @@ pub fn cited_by(c: &Client, reference: &str, o: &Opts) -> R<Value> {
         ));
         if v["results"].is_array() {
             checked.push("OpenAlex");
-            lists.push(openalex_hits(&v));
+            let mut hits = openalex_hits(&v);
+            if o.query.is_some() {
+                for h in &mut hits {
+                    h.search_hit = true;
+                }
+            }
+            lists.push(hits);
+            if o.since.is_some() || o.query.is_some() {
+                matching = v["meta"]["count"].as_i64();
+                // Total across versions, counted once per citing work.
+                let all = c.api(&format!("{OPENALEX}?filter={cites}&per-page=1&select=id"));
+                total = all["meta"]["count"].as_i64();
+            } else {
+                total = v["meta"]["count"].as_i64();
+            }
+            // OpenAlex's listable citers can lag the count on its own record;
+            // report the larger, so a single version is never under-counted.
+            let best = per_version.iter().filter_map(|p| p["openalex_cited_by"].as_i64()).max();
+            total = total.max(best);
         }
     }
     // Semantic Scholar: often lists arXiv preprints sooner.
@@ -259,14 +373,22 @@ pub fn cited_by(c: &Client, reference: &str, o: &Opts) -> R<Value> {
         .as_ref()
         .map(|r| meta::citation(r, &meta::link_for(r)))
         .unwrap_or_else(|| doi_link(&t.doi));
-    Ok(json!({
+    let mut out = json!({
         "work": work,
         "cited_by_count": total,
+        "versions_counted": per_version,
         "checked": checked,
         "returned": citing.len(),
         "citing": citing,
         "note": "listed by citation indexes, not checked against each citing paper's printed references; fetch a paper before citing it",
-    }))
+    });
+    if let Some(m) = matching {
+        out["openalex_matching"] = json!(m);
+    }
+    if !checked.contains(&"Semantic Scholar") {
+        out["unreachable"] = json!(["Semantic Scholar"]);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -319,5 +441,33 @@ mod tests {
             },
         );
         assert_eq!(cited[0].cited_by, Some(40));
+    }
+
+    #[test]
+    fn query_reaches_openalex_full_text_and_or() {
+        let mut oa = openalex_hits(&json!({"results": [
+            {"title": "CADEngBench: engineering-grade CAD", "doi": "https://doi.org/10.48550/arxiv.2608.09296", "publication_year": 2026, "type": "preprint", "authorships": []},
+            {"title": "Tolerance-aware CAD generation", "doi": "https://doi.org/10.1/tol", "publication_year": 2026, "type": "article", "authorships": []}
+        ]}));
+        for h in &mut oa {
+            h.search_hit = true;
+        }
+        let s2 = s2_hits(&json!({"data": [
+            {"citingPaper": {"title": "Unrelated shape work", "year": 2026, "externalIds": {"ArXiv": "2601.00001"}, "authors": []}},
+            {"citingPaper": {"title": "GD&T-aware drawing parser", "year": 2026, "externalIds": {"ArXiv": "2601.00002"}, "authors": []}}
+        ]}));
+        let o = Opts { query: Some("tolerance OR GD&T".into()), sort: "relevance".into(), ..opts() };
+        let got = merge(vec![oa, s2], &o);
+        let titles: Vec<&str> = got.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles.len(), 3, "{titles:?}");
+        assert_eq!(got[0].matched_in, Some("title"));
+        assert!(!titles.contains(&"Unrelated shape work"));
+        let eng = got.iter().find(|c| c.title.starts_with("CADEngBench")).unwrap();
+        assert!(eng.matched_in.unwrap().starts_with("abstract or full text"));
+        let g = query_groups("tolerance OR GD&T OR ISO");
+        assert!(!title_has(&g, "IsoGAN: isometric views"));
+        assert!(!title_has(&g, "BRep-GD: graph diffusion"));
+        assert!(title_has(&g, "Checking ISO 1101 callouts"));
+        assert!(title_has(&g, "Tolerancing-aware generation"));
     }
 }

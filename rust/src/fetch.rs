@@ -344,7 +344,7 @@ pub fn fetch(c: &Client, db_conn: &mut Connection, o: &FetchOpts) -> R<Value> {
         }
         let doc = pdf_doc(&data)?;
         let ev = verify(&doc, &ex, path)?;
-        return finish(db_conn, o, &ident, &title, "Local PDF", &cite_link, &doc, &ev, rec_ref, &integ, &data);
+        return finish(db_conn, o, &ident, &title, "Local PDF", &cite_link, &doc, &ev, rec_ref, &integ, &data, None);
     }
 
     let direct = if !t.arxiv.is_empty() {
@@ -404,7 +404,18 @@ pub fn fetch(c: &Client, db_conn: &mut Connection, o: &FetchOpts) -> R<Value> {
                 };
                 let source = cand.source.clone();
                 let title_out = if title.is_empty() { g.doc.title.clone() } else { title.clone() };
-                return finish(db_conn, o, &ident, &title_out, &source, &canonical, &g.doc, &g.ev, rec_ref, &integ, &g.raw);
+                // A DOI asked for, but the text came from a copy not marked as
+                // the published version: say so, since wording, figures and
+                // page numbers can differ from what the citation names.
+                let text_version = (t.arxiv.is_empty() && !t.doi.is_empty() && !cand.vor).then(|| {
+                    let kind = if g.final_url.contains("arxiv.org/") { "the arXiv preprint" } else { "an open copy not marked as the published version" };
+                    format!(
+                        "text is {kind} ({}), not the version of record of {}; check quotes, figures and page numbers against the published version",
+                        g.final_url,
+                        doi_link(&t.doi)
+                    )
+                });
+                return finish(db_conn, o, &ident, &title_out, &source, &canonical, &g.doc, &g.ev, rec_ref, &integ, &g.raw, text_version.as_deref());
             }
             Err(e) => c.note(&cand.url, &e.0),
         }
@@ -425,6 +436,7 @@ fn finish(
     rec: Option<&Record>,
     integ: &Value,
     raw: &[u8],
+    text_version: Option<&str>,
 ) -> R<Value> {
     let title = if title.is_empty() { ident } else { title };
     let cite = rec.map(|r| meta::citation(r, citation_link)).unwrap_or_else(|| format!("{title}. {citation_link}"));
@@ -434,7 +446,10 @@ fn finish(
     } else {
         meta_v = json!({"cite": cite});
     }
-    let verification = json!({"source": source, "evidence": ev});
+    let mut verification = json!({"source": source, "evidence": ev});
+    if let Some(tv) = text_version {
+        verification["text_version"] = json!(tv);
+    }
     let id = db::store(
         db_conn,
         &db::Entry {
@@ -450,7 +465,7 @@ fn finish(
         },
         o.keep_raw.as_deref(),
     )?;
-    Ok(json!({
+    let mut out = json!({
         "id": id,
         "title": title,
         "source": source,
@@ -460,7 +475,23 @@ fn finish(
         "passages": doc.body.len(),
         "verification": ev,
         "integrity": integ,
-    }))
+    });
+    if let Some(tv) = text_version {
+        out["text_version"] = json!(tv);
+    }
+    // The same text stored under another identifier (a preprint and its
+    // published DOI, say) is kept, but pointed out.
+    let same: Option<i64> = db_conn
+        .query_row(
+            "SELECT id FROM docs WHERE digest = ?1 AND id != ?2 AND ident != ?3 ORDER BY id LIMIT 1",
+            rusqlite::params![db::digest(&doc.body), id, ident],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(other) = same {
+        out["same_text_as"] = json!(other);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

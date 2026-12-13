@@ -112,6 +112,8 @@ pub struct PatentsReq {
     pub limit: Option<usize>,
     /// Only patents published in this year or later.
     pub since: Option<i64>,
+    /// Two-letter office code to keep, such as CN (needs the EPO key) or US.
+    pub country: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -292,7 +294,7 @@ impl Onpaper {
     async fn patents(&self, Parameters(r): Parameters<PatentsReq>) -> Result<String, String> {
         blocking(move || {
             let c = client()?;
-            out(patents::search(&c, &r.query, r.since, r.limit.unwrap_or(10).clamp(1, 100)), &c)
+            out(patents::search(&c, &r.query, r.since, r.country.as_deref(), r.limit.unwrap_or(10).clamp(1, 100)), &c)
         })
         .await
     }

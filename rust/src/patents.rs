@@ -164,6 +164,7 @@ fn epo(
     secret: &str,
     query: &str,
     since: Option<i64>,
+    country: Option<&str>,
     limit: usize,
 ) -> R<Vec<PatentHit>> {
     let tok = c.post_form(EPO_AUTH, key, secret, "grant_type=client_credentials")?;
@@ -174,6 +175,11 @@ fn epo(
     let mut cql = format!("ta all \"{}\"", terms.join(" "));
     if let Some(y) = since {
         cql.push_str(&format!(" and pd>={y}"));
+    }
+    if let Some(cc) = country {
+        // OPS indexes CNIPA, JPO, KIPO and other offices' publications under
+        // English titles and abstracts; pn=CN keeps Chinese ones.
+        cql.push_str(&format!(" and pn={cc}"));
     }
     let url = format!(
         "{EPO_SEARCH}?q={}&Range=1-{}",
@@ -223,14 +229,21 @@ fn patentsview(
     Ok(patentsview_hits(&v))
 }
 
-pub fn search(c: &Client, query: &str, since: Option<i64>, limit: usize) -> R<Value> {
+pub fn search(c: &Client, query: &str, since: Option<i64>, country: Option<&str>, limit: usize) -> R<Value> {
     if words(query).is_empty() {
         return miss("enter search words");
     }
+    let country = country.map(|cc| cc.trim().to_uppercase()).filter(|cc| !cc.is_empty());
+    if let Some(cc) = &country {
+        if cc.len() != 2 || !cc.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            return miss("--country takes a two-letter office code, such as CN, US, EP, WO, JP or KR");
+        }
+    }
+    let country = country.as_deref();
     let mut hits: Vec<PatentHit> = Vec::new();
     let mut checked = Vec::new();
     if let (Some(k), Some(s)) = (env("EPO_OPS_KEY"), env("EPO_OPS_SECRET")) {
-        match epo(c, &k, &s, query, since, limit) {
+        match epo(c, &k, &s, query, since, country, limit) {
             Ok(h) => {
                 checked.push("EPO Open Patent Services");
                 hits.extend(h);
@@ -238,7 +251,8 @@ pub fn search(c: &Client, query: &str, since: Option<i64>, limit: usize) -> R<Va
             Err(e) => c.note(EPO_SEARCH, &e.0),
         }
     }
-    if let Some(k) = env("PATENTSVIEW_API_KEY") {
+    // PatentsView holds US grants only.
+    if let Some(k) = env("PATENTSVIEW_API_KEY").filter(|_| country.is_none_or(|cc| cc == "US")) {
         match patentsview(c, &k, query, since, limit) {
             Ok(h) => {
                 checked.push("USPTO PatentsView");
@@ -246,6 +260,12 @@ pub fn search(c: &Client, query: &str, since: Option<i64>, limit: usize) -> R<Va
             }
             Err(e) => c.note(PATENTSVIEW, &e.0),
         }
+    }
+    if checked.is_empty() && country.is_some_and(|cc| cc != "US") && env("PATENTSVIEW_API_KEY").is_some() && env("EPO_OPS_KEY").is_none() {
+        return miss(format!(
+            "searching {} patents needs EPO Open Patent Services (EPO_OPS_KEY and EPO_OPS_SECRET, free at developers.epo.org); PatentsView covers US grants only. `patent NUMBER` reads any one patent without a key",
+            country.unwrap_or("")
+        ));
     }
     if checked.is_empty() {
         return miss(
@@ -275,7 +295,61 @@ pub struct PatentPage {
     pub assignees: Vec<String>,
     pub priority_date: String,
     pub publication_date: String,
+    /// Patents that cite this publication ("Cited By" on Google Patents).
     pub cited_by: Vec<String>,
+    /// Patents that cite another member of its family, not this publication.
+    pub family_cited_by: Vec<String>,
+}
+
+/// The language a publication's binding text is in, when it is not English.
+/// The English on its Google Patents page is then a translation (by the
+/// patent office or by machine), not the text the claims are granted in.
+pub fn translation_note(number: &str) -> Option<String> {
+    let lang = match number.get(..2)? {
+        "CN" | "TW" => "Chinese",
+        "JP" => "Japanese",
+        "KR" => "Korean",
+        "DE" | "AT" => "German",
+        "FR" => "French",
+        "RU" => "Russian",
+        "ES" => "Spanish",
+        "IT" => "Italian",
+        "BR" | "PT" => "Portuguese",
+        "NL" => "Dutch",
+        _ => return None,
+    };
+    Some(format!(
+        "English translation of a {lang} original; quote claims from the original at {}",
+        page_url(number).trim_end_matches("/en")
+    ))
+}
+
+/// What a Chinese kind code says about examination: an A publication is an
+/// unexamined application, B a granted invention patent, U a utility model
+/// granted without substantive examination.
+pub fn kind_status(number: &str) -> Option<&'static str> {
+    if !number.starts_with("CN") {
+        return None;
+    }
+    match number.trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start_matches(|c: char| c.is_ascii_digit()).chars().next()? {
+        'A' => Some("application published before examination (not granted)"),
+        'B' => Some("granted invention patent (examined)"),
+        'U' => Some("utility model (granted without substantive examination)"),
+        'S' => Some("design patent"),
+        _ => None,
+    }
+}
+
+fn numbers_in(doc: &Html, prop: &str) -> Vec<String> {
+    let sel = Selector::parse(&format!("tr[itemprop=\"{prop}\"] [itemprop=\"publicationNumber\"]")).unwrap();
+    let mut out: Vec<String> = Vec::new();
+    for e in doc.select(&sel) {
+        let n = clean(&e.text().collect::<String>());
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 pub fn parse_page(html: &str) -> PatentPage {
@@ -350,11 +424,8 @@ pub fn parse_page(html: &str) -> PatentPage {
         assignees: meta_scheme("DC.contributor", "assignee"),
         priority_date: itemprop("priorityDate"),
         publication_date: itemprop("publicationDate"),
-        cited_by: doc
-            .select(&sel("tr[itemprop=\"forwardReferencesOrig\"] [itemprop=\"publicationNumber\"], tr[itemprop=\"forwardReferencesFamily\"] [itemprop=\"publicationNumber\"]"))
-            .map(|e| clean(&e.text().collect::<String>()))
-            .filter(|s| !s.is_empty())
-            .collect(),
+        cited_by: numbers_in(&doc, "forwardReferencesOrig"),
+        family_cited_by: numbers_in(&doc, "forwardReferencesFamily"),
         number,
     }
 }
@@ -420,6 +491,10 @@ pub fn patent(c: &Client, dbc: &mut Connection, number: &str, keep_raw: Option<&
     if p.claims.is_empty() && p.abstract_text.is_empty() {
         return miss("patent page has no abstract or claims text");
     }
+    // Cite the publication found, kind code included, whatever form was typed.
+    let url = page_url(&p.number);
+    let translation = translation_note(&p.number);
+    let status = kind_status(&p.number);
     let mut body = vec![("Abstract".to_string(), p.abstract_text.clone())];
     body.extend(chunks("Claims", &p.claims, 6000));
     body.extend(chunks("Description", &p.description, 6000));
@@ -442,6 +517,7 @@ pub fn patent(c: &Client, dbc: &mut Connection, number: &str, keep_raw: Option<&
     let meta_v = json!({
         "cite": cite, "number": p.number, "inventors": p.inventors, "assignees": p.assignees,
         "priority_date": p.priority_date, "publication_date": p.publication_date, "cited_by": p.cited_by,
+        "family_cited_by": p.family_cited_by, "translation": translation, "status": status,
     });
     let verification =
         json!({"source": "Google Patents page", "number_matches": true, "source_type": "patent"});
@@ -470,6 +546,9 @@ pub fn patent(c: &Client, dbc: &mut Connection, number: &str, keep_raw: Option<&
         "assignees": p.assignees,
         "claims_words": p.claims.split_whitespace().count(),
         "cited_by_patents": p.cited_by.len(),
+        "cited_by_family_only": p.family_cited_by.len(),
+        "status": status,
+        "translation": translation,
         "source_type": "patent",
         "note": "a patent states what its applicant claims; it is not a peer-reviewed result",
     }))
@@ -528,7 +607,8 @@ mod tests {
           <section itemprop="claims"><div class="claims"><div class="claim">1. A method comprising <div class="claim-text">receiving a prompt;</div></div><div class="claim">2. The method of <span class="claim-ref">claim 1</span>, wherein the model is parametric.</div></div></section>
           <section itemprop="description"><p>Background. CAD is used widely. The invention improves it.</p></section>
           <dl><dd itemprop="publicationNumber">US11200000B2</dd></dl><dd itemprop="priorityDate">2020-05-01</dd><dd itemprop="publicationDate">2021-12-14</dd>
-          <table><tr itemprop="forwardReferencesOrig"><td><span itemprop="publicationNumber">US11999999B1</span></td></tr></table>
+          <table><tr itemprop="forwardReferencesOrig"><td><span itemprop="publicationNumber">US11999999B1</span></td></tr>
+          <tr itemprop="forwardReferencesFamily"><td><span itemprop="publicationNumber">CN118000000A</span></td></tr></table>
           </body></html>"#;
         let p = parse_page(html);
         assert_eq!(p.number, "US11200000B2");
@@ -541,5 +621,11 @@ mod tests {
         assert_eq!(p.assignees, vec!["Acme Corp"]);
         assert_eq!(p.priority_date, "2020-05-01");
         assert_eq!(p.cited_by, vec!["US11999999B1"]);
+        assert_eq!(p.family_cited_by, vec!["CN118000000A"]);
+        assert!(translation_note("CN117094203A").unwrap().starts_with("English translation of a Chinese original"));
+        assert!(translation_note("US12265764B2").is_none());
+        assert_eq!(kind_status("CN117094203A"), Some("application published before examination (not granted)"));
+        assert_eq!(kind_status("CN119416600B"), Some("granted invention patent (examined)"));
+        assert_eq!(kind_status("US12265764B2"), None);
     }
 }

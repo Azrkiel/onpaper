@@ -29,6 +29,28 @@ pub fn miss<T>(msg: impl Into<String>) -> R<T> {
     Err(Miss(msg.into()))
 }
 
+static CONTACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A contact address sent to Crossref as `mailto`, which moves requests into
+/// its "polite" pool (higher rate limits). Set once, from `--email`,
+/// `ONPAPER_EMAIL` or `UNPAYWALL_EMAIL`.
+pub fn set_contact(email: Option<&str>) {
+    if let Some(e) = email.map(str::trim).filter(|e| e.contains('@')) {
+        let _ = CONTACT.set(e.to_string());
+    }
+}
+
+/// Add `mailto` to Crossref API URLs when a contact address is set.
+pub fn with_contact(url: &str) -> String {
+    match CONTACT.get() {
+        Some(e) if url.starts_with("https://api.crossref.org/") && !url.contains("mailto=") => {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            format!("{url}{sep}mailto={}", enc(e))
+        }
+        _ => url.to_string(),
+    }
+}
+
 pub fn check_url(raw: &str) -> R<Url> {
     let u = Url::parse(raw).map_err(|_| Miss(format!("invalid URL: {raw}")))?;
     if u.scheme() != "https" || u.host_str().is_none() || !u.username().is_empty() || u.password().is_some() {
@@ -222,16 +244,20 @@ impl Client {
     }
 
     pub fn get_limited(&self, url: &str, school: bool, limit: u64) -> R<Resp> {
+        let url = &with_contact(url);
         let mut last = Miss("no attempt".into());
-        for attempt in 0..2 {
+        // Rate limits (429) get a longer, growing wait than other transient errors.
+        let tries = 3;
+        for attempt in 0..tries {
             match self.get_once(url, school, limit) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
-                    let transient = matches!(e.0.as_str(), "timeout" | "HTTP 429" | "HTTP 502" | "HTTP 503" | "HTTP 504");
-                    if attempt == 1 || !transient {
+                    let limited = e.0 == "HTTP 429";
+                    let transient = limited || matches!(e.0.as_str(), "timeout" | "HTTP 502" | "HTTP 503" | "HTTP 504");
+                    if attempt + 1 == tries || !transient || (!limited && attempt == 1) {
                         return Err(e);
                     }
-                    std::thread::sleep(Duration::from_millis(800));
+                    std::thread::sleep(Duration::from_millis(if limited { 1500 << attempt } else { 800 }));
                     last = e;
                 }
             }
@@ -591,6 +617,15 @@ pub fn site_of(u: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn crossref_gets_contact() {
+        set_contact(Some("someone@example.org"));
+        assert_eq!(with_contact("https://api.crossref.org/works?rows=1"), "https://api.crossref.org/works?rows=1&mailto=someone%40example%2Eorg");
+        assert_eq!(with_contact("https://api.crossref.org/works/10.1/x"), "https://api.crossref.org/works/10.1/x?mailto=someone%40example%2Eorg");
+        assert_eq!(with_contact("https://api.openalex.org/works"), "https://api.openalex.org/works");
+    }
+
     use super::*;
 
     #[test]
