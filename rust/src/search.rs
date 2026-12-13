@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::meta::{self, ARXIV_API, CROSSREF, DATACITE, EP};
 use crate::net::{enc, Client};
-use crate::text::{clean, title_matches, words};
+use crate::text::{strip_markup, title_matches, words};
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Hit {
@@ -20,6 +20,20 @@ pub struct Hit {
     /// reference carries its title whole, so 0.9 or more marks a confident match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title_match: Option<f64>,
+    /// paper, preprint or dataset: what kind of source this is.
+    pub source_type: &'static str,
+}
+
+/// What kind of source a registry record is, from its registry and type.
+pub fn source_type_of(registry: &str, kind: &str) -> &'static str {
+    let k = kind.to_lowercase();
+    if registry.eq_ignore_ascii_case("arxiv") || k == "preprint" || k == "posted-content" {
+        "preprint"
+    } else if k == "dataset" || k == "software" {
+        "dataset"
+    } else {
+        "paper"
+    }
 }
 
 /// Below this share of its title in the query, a hit is a guess, not a match.
@@ -38,8 +52,11 @@ pub fn crossref_hits(v: &Value) -> Vec<Hit> {
         .as_array()
         .into_iter()
         .flatten()
+        // Figures, tables and supplementary files ("component") are parts of
+        // another work, not works to cite.
+        .filter(|it| it["type"].as_str() != Some("component"))
         .filter_map(|it| {
-            let title = clean(it["title"][0].as_str()?);
+            let title = strip_markup(it["title"][0].as_str()?);
             let doi = it["DOI"].as_str()?.to_lowercase();
             (!title.is_empty()).then(|| Hit {
                 title,
@@ -53,6 +70,7 @@ pub fn crossref_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "Crossref".into(),
                 kind: it["type"].as_str().unwrap_or("").into(),
+                source_type: "paper",
                 title_match: None,
             })
         })
@@ -67,7 +85,7 @@ pub fn datacite_hits(v: &Value) -> Vec<Hit> {
         .filter_map(|r| {
             let a = &r["attributes"];
             Some(Hit {
-                title: clean(a["titles"][0]["title"].as_str()?),
+                title: strip_markup(a["titles"][0]["title"].as_str()?),
                 doi: a["doi"].as_str()?.to_lowercase(),
                 year: year_of(&a["publicationYear"]),
                 authors: a["creators"]
@@ -78,6 +96,7 @@ pub fn datacite_hits(v: &Value) -> Vec<Hit> {
                     .collect(),
                 registry: "DataCite".into(),
                 kind: a["types"]["resourceTypeGeneral"].as_str().unwrap_or("").into(),
+                source_type: "paper",
                 title_match: None,
             })
         })
@@ -132,6 +151,7 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
             authors: r.authors,
             registry: "arXiv".into(),
             kind: "preprint".into(),
+            source_type: "paper",
             title_match: None,
         });
     }
@@ -140,16 +160,20 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
         for it in v["resultList"]["result"].as_array().into_iter().flatten() {
             if let (Some(doi), Some(title)) = (it["doi"].as_str(), it["title"].as_str()) {
                 results.push(Hit {
-                    title: clean(title),
+                    title: strip_markup(title),
                     doi: doi.to_lowercase(),
                     year: year_of(&it["pubYear"]),
                     authors: vec![it["authorString"].as_str().unwrap_or("").to_string()],
                     registry: "Europe PMC".into(),
                     kind: String::new(),
+                    source_type: "paper",
                     title_match: None,
                 });
             }
         }
+    }
+    for h in results.iter_mut() {
+        h.source_type = source_type_of(&h.registry, &h.kind);
     }
     let hits = rank(results, query, limit);
     if !hits.is_empty() && !hits.iter().any(|h| h.title_match.is_some_and(|m| m >= CONFIDENT)) {
@@ -162,11 +186,31 @@ pub fn search(c: &Client, query: &str, limit: usize) -> Vec<Hit> {
 }
 
 pub fn rank(mut results: Vec<Hit>, query: &str, limit: usize) -> Vec<Hit> {
+    let qlist = words(query);
     for it in results.iter_mut() {
-        let m = crate::text::title_score(&it.title, query);
+        let mut m = crate::text::title_score(&it.title, query);
+        // A short, generic title ("Text Generation", "CAD") can sit inside almost
+        // any query. Count it as found only when it appears as a phrase and is
+        // most of the query, or the query also names one of its authors.
+        // A short, generic title ("Text Generation", "Geometric Dimensioning
+        // and Tolerancing") can sit inside a topic query. Count it as found
+        // only when it appears as a phrase and the rest of the query reads as
+        // a reference to it: its author or year, or nothing much else.
+        let title_words = words(&it.title);
+        let tw = title_words.len();
+        if tw <= 5 && m >= CONFIDENT {
+            let phrase = title_matches(&it.title, query);
+            let hay = crate::text::joined(query);
+            let author = it.authors.iter().any(|a| crate::text::name_in(a, &hay));
+            let year = it.year.is_some_and(|y| qlist.contains(&y.to_string()));
+            let extra = qlist.iter().filter(|w| !title_words.contains(w)).count();
+            if !phrase || (!author && !year && (extra >= 2 || tw * 2 < qlist.len())) {
+                m = m.min(0.6);
+            }
+        }
         it.title_match = Some((m * 100.0).round() / 100.0);
     }
-    let qwords: std::collections::HashSet<String> = words(query).into_iter().collect();
+    let qwords: std::collections::HashSet<String> = qlist.into_iter().collect();
     let key = |it: &Hit| {
         let tw: std::collections::HashSet<String> = words(&it.title).into_iter().collect();
         let aw: std::collections::HashSet<String> = words(&it.authors.join(" ")).into_iter().collect();
@@ -203,6 +247,7 @@ mod tests {
             authors: vec![a.into()],
             registry: "Crossref".into(),
             kind: String::new(),
+            source_type: "paper",
             title_match: None,
         };
         let r = rank(
@@ -218,6 +263,58 @@ mod tests {
     }
 
     #[test]
+    fn short_generic_titles_are_not_confident() {
+        let mk = |t: &str, a: &str| Hit {
+            title: t.into(),
+            doi: format!("10.1/{t}"),
+            year: Some(2020),
+            authors: vec![a.into()],
+            registry: "Crossref".into(),
+            kind: String::new(),
+            source_type: "paper",
+            title_match: None,
+        };
+        let r = rank(vec![mk("Text Generation", "Lee"), mk("CAD", "Kim")], "text-to-CAD generation", 5);
+        assert!(r.iter().all(|h| h.title_match.unwrap() < CONFIDENT), "{r:?}");
+        // A short title is still confident when the query is a reference naming its authors.
+        let r = rank(vec![mk("Layer normalization", "Ba")], "Ba JL, Kiros JR, Hinton GE. Layer normalization. arXiv preprint 2016", 5);
+        assert_eq!(r[0].title_match, Some(1.0));
+        let r = rank(vec![mk("DeepCAD", "Wu")], "DeepCAD", 5);
+        assert_eq!(r[0].title_match, Some(1.0));
+        // A generic book title inside a topic query is a guess.
+        let r = rank(
+            vec![mk("Geometric Dimensioning and Tolerancing", "Krulikowski")],
+            "geometric dimensioning and tolerancing large language model",
+            5,
+        );
+        assert!(r[0].title_match.unwrap() < CONFIDENT, "{r:?}");
+        // The same title cited with its year still counts.
+        let r = rank(
+            vec![mk("Geometric Dimensioning and Tolerancing", "Krulikowski")],
+            "Geometric Dimensioning and Tolerancing. Delmar, 2020",
+            5,
+        );
+        assert_eq!(r[0].title_match, Some(1.0));
+    }
+
+    #[test]
+    fn overlap_later_in_title_counts() {
+        let s = crate::text::title_score("A dual-head self-reflective framework for text-to-CAD generation", "text to CAD generation");
+        assert!((s - 4.0 / 11.0).abs() < 1e-9, "{s}");
+    }
+
+    #[test]
+    fn crossref_components_and_entities() {
+        let v = serde_json::json!({"message": {"items": [
+            {"title": ["Use of Model-Based Definition to Support Learning of GD&amp;T"], "DOI": "10.18260/1-2--29066", "type": "proceedings-article"},
+            {"title": ["Table 2: Evaluation of ML models"], "DOI": "10.7717/peerj.15797/table-2", "type": "component"}
+        ]}});
+        let h = crossref_hits(&v);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].title, "Use of Model-Based Definition to Support Learning of GD&T");
+    }
+
+    #[test]
     fn near_miss_is_not_confident() {
         // FastQC has no registry record; a similar tool's paper must not pass as it.
         let hit = Hit {
@@ -227,6 +324,7 @@ mod tests {
             authors: vec!["Thrash".into()],
             registry: "Crossref".into(),
             kind: String::new(),
+            source_type: "paper",
             title_match: None,
         };
         let r = rank(vec![hit], "Andrews S. FastQC: a quality control tool for high throughput sequence data. 2010", 5);

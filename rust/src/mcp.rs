@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::net::{Client, Miss, R};
-use crate::{db, fetch, page, refs, render, search};
+use crate::{cites, db, fetch, page, patents, refs, render, repos, search, standards};
 
 #[derive(Clone)]
 pub struct Onpaper {
@@ -80,6 +80,56 @@ pub struct PageReq {
     pub url: String,
     /// "obscura" (local) or "firecrawl" (hosted, needs FIRECRAWL_API_KEY) for JavaScript-only pages.
     pub render: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct CitedByReq {
+    /// DOI or arXiv ID of the paper whose citing papers you want.
+    pub reference: String,
+    /// Number of citing papers, 1 to 200 (default 25).
+    pub limit: Option<usize>,
+    /// Only papers published in this year or later.
+    pub since: Option<i64>,
+    /// Only citing papers whose titles contain these words.
+    pub query: Option<String>,
+    /// "recent" (default), "cited" (most cited first) or "relevance" (with query).
+    pub sort: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct StandardReq {
+    /// Standard designation, such as "ISO 10303-21" or "ISO 2768-1:1989".
+    pub designation: String,
+    /// Download the ISO Open Data file again even if the cached copy is recent.
+    pub refresh: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PatentsReq {
+    /// Words to look for in patent titles and abstracts.
+    pub query: String,
+    /// Number of patents, 1 to 100 (default 10).
+    pub limit: Option<usize>,
+    /// Only patents published in this year or later.
+    pub since: Option<i64>,
+    /// Two-letter office code to keep, such as CN (needs the EPO key) or US.
+    pub country: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct PatentReq {
+    /// Publication number with its country code, such as US10984580B2 or EP3654212A1.
+    pub number: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ReposReq {
+    /// Search words. Optional when paper is given (the paper's title is used).
+    pub query: Option<String>,
+    /// DOI or arXiv ID of a paper to rank repositories against.
+    pub paper: Option<String>,
+    /// Number of repositories, 1 to 20 (default 5).
+    pub limit: Option<usize>,
 }
 
 fn out(r: R<Value>, c: &Client) -> Result<String, String> {
@@ -179,11 +229,15 @@ impl Onpaper {
 
     #[tool(description = "Resolve a paper's reference list to links and check each link against the cited work's registry record. Each reference is verified, probable, unconfirmed, url only or unresolved, with a confidence score; nothing is guessed.")]
     async fn refs(&self, Parameters(r): Parameters<RefReq>) -> Result<String, String> {
+        let path = self.db.clone();
         blocking(move || {
             let c = client()?;
             match (r.text, r.reference) {
                 (Some(t), _) => out(Ok(refs::resolve_text(&c, &t)), &c),
-                (None, Some(reference)) => out(refs::refs(&c, &reference, r.limit.unwrap_or(300).clamp(1, 300)), &c),
+                (None, Some(reference)) => {
+                    let dbc = db::open(&path).ok();
+                    out(refs::refs(&c, dbc.as_ref(), &reference, r.limit.unwrap_or(300).clamp(1, 300)), &c)
+                }
                 (None, None) => Err("give reference (a work) or text (one printed reference)".into()),
             }
         })
@@ -214,6 +268,58 @@ impl Onpaper {
         })
         .await
     }
+
+    #[tool(description = "Later papers that cite a paper (forward citations), merged from OpenAlex and Semantic Scholar. Filter by year or title words, sort by date or citation count. Nothing is stored; fetch the ones you need.")]
+    async fn cited_by(&self, Parameters(r): Parameters<CitedByReq>) -> Result<String, String> {
+        blocking(move || {
+            let c = client()?;
+            let sort = r.sort.unwrap_or_else(|| "recent".into());
+            let o = cites::Opts { limit: r.limit.unwrap_or(25).clamp(1, 200), since: r.since, query: r.query, sort };
+            out(cites::cited_by(&c, &r.reference, &o), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Look up an ISO standard in ISO's open metadata: title, edition, publication date, status (published, withdrawn, confirmed) and the edition that replaced a withdrawn one. The standard's text itself is sold by ISO and is not retrieved.")]
+    async fn standard(&self, Parameters(r): Parameters<StandardReq>) -> Result<String, String> {
+        let path = self.db.clone();
+        blocking(move || {
+            let c = client()?;
+            out(standards::standard(&c, &path, &r.designation, r.refresh.unwrap_or(false)), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Search patents through EPO Open Patent Services and USPTO PatentsView (needs a free key: EPO_OPS_KEY and EPO_OPS_SECRET, or PATENTSVIEW_API_KEY). Patents state what an applicant claims; they are not peer-reviewed results.")]
+    async fn patents(&self, Parameters(r): Parameters<PatentsReq>) -> Result<String, String> {
+        blocking(move || {
+            let c = client()?;
+            out(patents::search(&c, &r.query, r.since, r.country.as_deref(), r.limit.unwrap_or(10).clamp(1, 100)), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Read one patent (abstract, claims, description, dates, assignees and the patents that cite it) from its public Google Patents page and store it. No key needed.")]
+    async fn patent(&self, Parameters(r): Parameters<PatentReq>) -> Result<String, String> {
+        let path = self.db.clone();
+        blocking(move || {
+            let c = client()?;
+            let mut dbc = db::open(&path).map_err(|e| e.0)?;
+            out(patents::patent(&c, &mut dbc, &r.number, std::env::var("ONPAPER_RAW_DIR").ok().filter(|v| !v.is_empty()).as_deref()), &c)
+        })
+        .await
+    }
+
+    #[tool(description = "Find GitHub repositories for a topic or a paper, ranked by tie to the paper (linked from its text, README cites it, or search only), then by whether the owner is an author, license, tests, CI and releases; stars only break ties. README figures are checked against the stored paper. Repositories are unreviewed: use them for code or data, never as a source of facts. Reads metadata and README text only; nothing is cloned or run.")]
+    async fn repos(&self, Parameters(r): Parameters<ReposReq>) -> Result<String, String> {
+        let path = self.db.clone();
+        blocking(move || {
+            let c = client()?;
+            let dbc = db::open(&path).ok();
+            out(repos::repos(&c, dbc.as_ref(), r.query.as_deref().unwrap_or(""), r.paper.as_deref(), r.limit.unwrap_or(5).clamp(1, 20)), &c)
+        })
+        .await
+    }
 }
 
 #[tool_handler]
@@ -223,8 +329,9 @@ impl ServerHandler for Onpaper {
             .with_server_info(Implementation::new("onpaper", env!("CARGO_PKG_VERSION")))
             .with_instructions(
             "onpaper finds research papers and stores verified full text locally. Typical flow: search -> fetch (returns an id) -> read or find. \
-             Use refs to follow a paper's citations and check to see retractions and preprint status. Use page for non-paper sources; \
-             those are marked as not peer reviewed. Cite with the 'cite' or 'citation' field returned by fetch.",
+             Use refs to follow a paper's citations backward, cited_by to find later papers that cite it, and check to see retractions and preprint status. \
+             Use standard for an ISO standard's status, patents and patent for patents, and repos for code. Use page for other non-paper sources. \
+             Every result carries a source_type (paper, preprint, patent, standard, repository, page); only papers are peer reviewed, and repositories are never a source of facts. Cite with the 'cite' or 'citation' field returned by fetch.",
         )
     }
 }

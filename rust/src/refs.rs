@@ -21,6 +21,13 @@ static ARXIV_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| {
 static DOI_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b(10\.\d{4,9}/[^\s"<>]+)"#).unwrap());
 static URL_IN_TEXT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https://[^\s"<>]+"#).unwrap());
 static YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(1[5-9]\d\d|20\d\d)\b").unwrap());
+static REF_HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^[ \t]*(?:\d{1,2}\.?[ \t]*)?(references|bibliography|literature cited|works cited)[ \t]*$").unwrap());
+static APPENDIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^[ \t]*(?:[A-H]\.?[ \t]+)?(appendix|appendices|supplementary (?:material|materials|information)|checklist)\b").unwrap()
+});
+static BRACKET_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*\[(\d{1,3})\][ \t]*").unwrap());
+static DOT_NUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(\d{1,3})\.[ \t]+").unwrap());
 
 #[derive(Serialize, Default, Clone, Debug)]
 pub struct Score {
@@ -124,6 +131,62 @@ pub fn guess_title(text: &str) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
+}
+
+/// The reference list printed in a stored full text (a PDF's last pages or an
+/// HTML article), split into entries. Used when no registry carries the list,
+/// as for most arXiv preprints.
+pub fn printed_refs(passages: &[(String, String)]) -> Vec<RefIn> {
+    let text: String = passages.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+    let Some(h) = REF_HEADING.find_iter(&text).last() else { return vec![] };
+    let mut tail = &text[h.end()..];
+    if let Some(a) = APPENDIX.find(tail) {
+        tail = &tail[..a.start()];
+    }
+    // Page numbers and running heads left between pages.
+    let tail: String = tail.lines().filter(|l| !l.trim().chars().all(|c| c.is_ascii_digit())).collect::<Vec<_>>().join("\n");
+    let split_at = |re: &Regex| -> Vec<String> {
+        let starts: Vec<(usize, usize)> = re.find_iter(&tail).map(|m| (m.start(), m.end())).collect();
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, (_, e))| tail[*e..starts.get(i + 1).map(|n| n.0).unwrap_or(tail.len())].to_string())
+            .collect()
+    };
+    let entries: Vec<String> = if BRACKET_NUM.find_iter(&tail).count() >= 3 {
+        split_at(&BRACKET_NUM)
+    } else if DOT_NUM.captures_iter(&tail).take(3).enumerate().all(|(i, c)| c[1].parse::<usize>().ok() == Some(i + 1))
+        && DOT_NUM.find_iter(&tail).count() >= 3
+    {
+        split_at(&DOT_NUM)
+    } else {
+        // Author-year lists: a new entry starts after a line ending in a full
+        // stop, on a capitalised line with a comma early on ("Wu, R., ...").
+        let mut out: Vec<String> = Vec::new();
+        let mut prev_end = true;
+        for l in tail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let starts = l.chars().next().is_some_and(char::is_uppercase) && l.chars().take(40).any(|c| c == ',');
+            if prev_end && starts || out.is_empty() {
+                out.push(l.to_string());
+            } else if let Some(last) = out.last_mut() {
+                last.push(' ');
+                last.push_str(l);
+            }
+            prev_end = l.ends_with('.');
+        }
+        out
+    };
+    entries
+        .into_iter()
+        .map(|e| crate::text::clean(&e))
+        .filter(|e| (20..=1200).contains(&e.len()))
+        .take(300)
+        .enumerate()
+        .map(|(i, text)| {
+            let (volume, first_page) = VOL_PAGE.captures(&text).map(|m| (m[1].to_string(), m[2].to_string())).unwrap_or_default();
+            RefIn { key: (i + 1).to_string(), text, volume, first_page, ..Default::default() }
+        })
+        .collect()
 }
 
 struct Cand {
@@ -318,7 +381,7 @@ fn openalex_refs(c: &Client, doi: &str) -> Vec<(RefIn, Record)> {
     out
 }
 
-pub fn refs(c: &Client, reference: &str, limit: usize) -> R<Value> {
+pub fn refs(c: &Client, db: Option<&rusqlite::Connection>, reference: &str, limit: usize) -> R<Value> {
     let t = parse_ref(reference)?;
     let mut rec = if !t.doi.is_empty() { meta::lookup(c, &t.doi, &t.arxiv) } else { None };
     let mut list: Vec<RefIn> = rec.as_ref().map(|r| r.references.clone()).unwrap_or_default();
@@ -346,6 +409,16 @@ pub fn refs(c: &Client, reference: &str, limit: usize) -> R<Value> {
                     list = d.refs;
                     origin = "citation_reference tags on the article page";
                 }
+            }
+        }
+    }
+    // The list printed in a copy already fetched into the local index.
+    if list.is_empty() {
+        let ident = if !t.doi.is_empty() { t.doi.clone() } else { citable_url(&t.url) };
+        if let Some(stored) = db.and_then(|d| crate::db::latest(d, &ident).ok().flatten()) {
+            list = printed_refs(&stored.passages);
+            if !list.is_empty() {
+                origin = "reference list printed in the stored full text";
             }
         }
     }
@@ -449,6 +522,22 @@ mod tests {
         let cands = vec![Cand { rec: reprint, via: "x" }, Cand { rec: bmj, via: "x" }];
         assert_eq!(best(&r, cands).unwrap().0.rec.doi, "10.1136/bmj.322.7280.226");
         assert_eq!(&VOL_PAGE.captures("Bioinformatics. 2013;29(1):15-21.").unwrap()[1], "29");
+    }
+
+    #[test]
+    fn printed_lists() {
+        let page = |t: &str| vec![("Page 9".to_string(), t.to_string())];
+        let numbered = "Conclusion\nWe did it.\nReferences\n[1] Rundi Wu, Chang Xiao, and Changxi Zheng. DeepCAD: A deep\ngenerative network for computer-aided design models. In ICCV, 2021.\n[2] Karl D. D. Willis, Yewen Pu, Jieliang Luo. Fusion 360 Gallery. ACM TOG, 40(4):54, 2021.\n12\n[3] Ari Seff, Yaniv Ovadia, Wenda Zhou, and Ryan P. Adams. SketchGraphs: A large-scale dataset. 2020.\nA Appendix\nMore tables here [4] not a reference.";
+        let r = printed_refs(&page(numbered));
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert!(r[0].text.starts_with("Rundi Wu"));
+        assert!(r[0].text.contains("deep generative"));
+        assert_eq!((r[1].volume.as_str(), r[1].first_page.as_str()), ("40", "54"));
+        let author_year = "REFERENCES\nWu, R., Xiao, C., Zheng, C., 2021. DeepCAD: A deep generative network\nfor computer-aided design models. In: ICCV.\nWillis, K.D.D., Pu, Y., 2021. Fusion 360 Gallery: A dataset and environment\nfor programmatic CAD construction. ACM TOG.\nSeff, A., Ovadia, Y., 2020. SketchGraphs. arXiv.";
+        let r = printed_refs(&page(author_year));
+        assert_eq!(r.len(), 3, "{r:?}");
+        assert!(r[1].text.ends_with("ACM TOG."));
+        assert!(printed_refs(&page("No reference list here.")).is_empty());
     }
 
     #[test]

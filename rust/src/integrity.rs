@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::meta::{self, Notice, Record, CROSSREF, OPENALEX};
 use crate::net::{doi_link, doi_path, enc, Client};
-use crate::text::{name_in, joined, title_similarity};
+use crate::text::{joined, name_in, title_similarity, words};
 
 fn rank(kind: &str) -> u8 {
     let k = kind.to_lowercase();
@@ -60,33 +60,55 @@ fn notices_pointing_at(c: &Client, doi: &str) -> Option<Vec<Notice>> {
 
 /// A journal article matching a preprint's title and first author.
 pub fn published_version(c: &Client, pre: &Record) -> Option<(String, &'static str)> {
+    published_version_lookup(c, pre).ok().flatten()
+}
+
+/// As `published_version`, but `Err(())` when Crossref could not be asked,
+/// so "none found" is not reported when nothing was checked.
+pub fn published_version_lookup(c: &Client, pre: &Record) -> Result<Option<(String, &'static str)>, ()> {
     if let Some(d) = pre.preprint_of.first() {
-        return Some((d.clone(), "registry relation"));
+        return Ok(Some((d.clone(), "registry relation")));
     }
     if pre.title.split_whitespace().count() < 3 {
-        return None;
+        return Ok(None);
     }
     let v = c.api(&format!(
         "{CROSSREF}?query.bibliographic={}&filter=type:journal-article,type:proceedings-article&rows=10",
         enc(&pre.title)
     ));
+    if !v["message"]["items"].is_array() {
+        return Err(());
+    }
     let first = pre.authors.first().map(|a| a.to_lowercase()).unwrap_or_default();
+    let mut near: Option<(f64, String)> = None;
     for it in v["message"]["items"].as_array().into_iter().flatten() {
         let r = meta::from_crossref(it);
         if r.doi.is_empty() || r.doi.starts_with("10.48550/") {
             continue;
         }
-        let authors = joined(&r.authors.join(" "));
-        if title_similarity(&pre.title, &r.title) >= 0.95 && !first.is_empty() && name_in(&first, &authors) {
-            if let (Some(a), Some(b)) = (pre.year, r.year) {
-                if b < a - 1 {
-                    continue;
-                }
+        if let (Some(a), Some(b)) = (pre.year, r.year) {
+            if b < a - 1 {
+                continue;
             }
-            return Some((r.doi, "title and first-author match"));
+        }
+        let authors = joined(&r.authors.join(" "));
+        if first.is_empty() || !name_in(&first, &authors) {
+            continue;
+        }
+        let sim = title_similarity(&pre.title, &r.title);
+        if sim >= 0.95 {
+            return Ok(Some((r.doi, "title and first-author match")));
+        }
+        // Titles are often reworded slightly on publication ("Models" becomes
+        // "Designs"). Accept a close title only when most of the author list
+        // agrees too.
+        let named: Vec<&String> = pre.authors.iter().filter(|a| words(a).iter().any(|w| w.len() >= 3)).take(6).collect();
+        let shared = named.iter().filter(|a| name_in(a, &authors)).count();
+        if sim >= 0.8 && named.len() >= 2 && shared * 4 >= named.len() * 3 && near.as_ref().is_none_or(|(s, _)| sim > *s) {
+            near = Some((sim, r.doi));
         }
     }
-    None
+    Ok(near.map(|(_, doi)| (doi, "close title and most authors match")))
 }
 
 fn looks_like_notice(title: &str) -> bool {
@@ -172,10 +194,15 @@ pub fn check(c: &Client, rec: Option<&Record>, doi: &str) -> Value {
     }
     if let Some(r) = rec {
         if r.is_preprint {
-            let pv = published_version(c, r);
+            let looked = published_version_lookup(c, r);
+            let pv = looked.clone().ok().flatten();
             out["preprint"] = json!({
                 "is_preprint": true,
-                "published_version": pv.as_ref().map(|(d, _)| doi_link(d)),
+                "published_version": match &looked {
+                    Ok(Some((d, _))) => json!(doi_link(d)),
+                    Ok(None) => Value::Null,
+                    Err(()) => json!("unknown (Crossref unreachable)"),
+                },
                 "matched_by": pv.as_ref().map(|(_, how)| *how),
                 "journal_ref": if r.journal_ref.is_empty() { Value::Null } else { json!(r.journal_ref) },
             });
@@ -209,5 +236,13 @@ mod tests {
         assert!(rank("retraction") > rank("correction"));
         assert!(looks_like_notice("retraction notice to: some paper"));
         assert!(!looks_like_notice("retracted: hydroxychloroquine or chloroquine with or without a macrolide"));
+    }
+
+    #[test]
+    fn title_reworded_on_publication() {
+        let a = "Text2CAD: Generating Sequential CAD Models from Beginner-to-Expert Level Text Prompts";
+        let b = "Text2CAD: Generating Sequential CAD Designs from Beginner-to-Expert Level Text Prompts";
+        let s = title_similarity(a, b);
+        assert!((0.8..0.95).contains(&s), "{s}");
     }
 }
